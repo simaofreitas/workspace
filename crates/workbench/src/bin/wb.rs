@@ -246,6 +246,7 @@ async fn follow(daemon: &Daemon, thread: &str, after: u64, until_turn_ends: bool
         }
     }
     let mut speaker: Option<String> = None;
+    let mut screen = Screen::default();
     let mut asked: Option<(String, u64, bool)> = None;
     daemon
         .follow(thread, after, |event| {
@@ -262,10 +263,11 @@ async fn follow(daemon: &Daemon, thread: &str, after: u64, until_turn_ends: bool
                     .get(session)
                     .cloned()
                     .unwrap_or_else(|| "agent".into());
+                screen.close();
                 println!("\n{}", bold(&format!("── {role}")));
                 speaker = Some(session.clone());
             }
-            print_event(&event);
+            screen.print(&event);
             if event.kind == EventType::GateOpened
                 && let Some(gate) = event.data["gate"].as_str()
             {
@@ -283,6 +285,7 @@ async fn follow(daemon: &Daemon, thread: &str, after: u64, until_turn_ends: bool
             Ok(!(finished || turn_over))
         })
         .await?;
+    screen.close();
     if let Some((gate, seq, stage)) = asked {
         let answer = if stage {
             ask("Approve? [y]es / [n]o: ")?
@@ -323,22 +326,67 @@ fn is_turn_over(event: &Event) -> bool {
     event.data["status"] == "waiting" && event.data["session_status"] == "idle"
 }
 
+/// The terminal as `follow` writes to it. A tool line stays open while the tool runs, so its result can finish it.
+#[derive(Default)]
+struct Screen {
+    open_tool: Option<String>,
+    last_was_tool: bool,
+}
+
+impl Screen {
+    /// End an open tool line before printing anything else.
+    fn close(&mut self) {
+        if self.open_tool.take().is_some() {
+            println!();
+        }
+    }
+
+    fn print(&mut self, event: &Event) {
+        if event.kind == EventType::SessionTool {
+            self.tool(event);
+        } else {
+            self.close();
+            self.last_was_tool = false;
+            print_event(event);
+        }
+        let _ = std::io::stdout().flush();
+    }
+
+    fn tool(&mut self, event: &Event) {
+        let id = event.data["tool_call"].as_str().unwrap_or("").to_string();
+        let mark = match event.data["status"].as_str().unwrap_or("") {
+            "done" => "\x1b[32m✓\x1b[0m",
+            "failed" => "\x1b[31m✗\x1b[0m",
+            _ => "",
+        };
+        if !mark.is_empty() && self.open_tool.as_ref() == Some(&id) {
+            println!("  {mark}");
+            self.open_tool = None;
+            return;
+        }
+        self.close();
+        if !self.last_was_tool {
+            println!();
+        }
+        self.last_was_tool = true;
+        let line = match event.data["detail"].as_str() {
+            Some(detail) => format!("  ⏺ {}  {detail}", event.summary),
+            None => format!("  ⏺ {}", event.summary),
+        };
+        if mark.is_empty() {
+            print!("{}", dim(&line));
+            self.open_tool = Some(id);
+        } else {
+            println!("{}  {mark}", dim(&line));
+        }
+    }
+}
+
 fn print_event(event: &Event) {
     match event.kind {
         EventType::SessionMessage => print!("{}", event.data["text"].as_str().unwrap_or("")),
         EventType::SessionThought => print!("{}", dim(event.data["text"].as_str().unwrap_or(""))),
-        EventType::SessionTool => {
-            if !event.summary.is_empty() {
-                println!(
-                    "\n{}",
-                    dim(&format!(
-                        "  ⏺ {} {}",
-                        event.summary,
-                        event.data["status"].as_str().unwrap_or("")
-                    ))
-                );
-            }
-        }
+        EventType::SessionTool => {}
         EventType::SessionPlan => {
             println!("\n{}", dim("  plan:"));
             for entry in event.data["entries"].as_array().into_iter().flatten() {
@@ -387,7 +435,6 @@ fn print_event(event: &Event) {
         }
         EventType::ThreadCreated | EventType::IntegrationEvent => {}
     }
-    let _ = std::io::stdout().flush();
 }
 
 fn dim(s: &str) -> String {
