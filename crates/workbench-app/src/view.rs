@@ -7,6 +7,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use std::collections::HashSet;
 use tokio::sync::mpsc::UnboundedSender;
 use workbench::config::Config;
 use workbench::schema::{Artifact, Event, EventType, Session, StageStatus, Thread, ThreadStatus};
@@ -661,6 +662,12 @@ impl Workbench {
             .gap_1()
             .pr_2();
         let mut speaker: Option<String> = None;
+        let ended: HashSet<&str> = self
+            .events
+            .iter()
+            .filter(|e| e.kind == EventType::SessionTool && e.data["status"] != "running")
+            .filter_map(|e| e.data["tool_call"].as_str())
+            .collect();
         for event in &self.events {
             let text = match event.kind {
                 EventType::SessionMessage => event.data["text"]
@@ -669,8 +676,8 @@ impl Workbench {
                 EventType::UserMessage => event.data["text"]
                     .as_str()
                     .map(|t| (format!("> {}", t.trim()), rgb(0x8fd9ff).into())),
-                EventType::SessionTool if !event.summary.is_empty() => {
-                    Some((format!("⏺ {}", event.summary), theme.muted_foreground))
+                EventType::SessionTool => {
+                    tool_line(event, &ended).map(|t| (t, theme.muted_foreground))
                 }
                 EventType::ArtifactCreated => {
                     Some((format!("◆ published {}", event.summary), violet()))
@@ -833,4 +840,22 @@ impl Workbench {
                     .children(rows),
             )
     }
+}
+
+/// One line per tool call: shown while it runs, then replaced by its result.
+fn tool_line(event: &Event, ended: &HashSet<&str>) -> Option<String> {
+    let status = event.data["status"].as_str().unwrap_or("");
+    let id = event.data["tool_call"].as_str().unwrap_or("");
+    if event.summary.is_empty() || status == "running" && ended.contains(id) {
+        return None;
+    }
+    let mark = match status {
+        "done" => "✓",
+        "failed" => "✗",
+        _ => "…",
+    };
+    Some(match event.data["detail"].as_str() {
+        Some(detail) => format!("⏺ {}  {detail}  {mark}", event.summary),
+        None => format!("⏺ {}  {mark}", event.summary),
+    })
 }

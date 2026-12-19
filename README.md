@@ -84,7 +84,7 @@ Threads waiting on you, running and done are on the left. The selected thread is
 
 ![A task thread asking permission](docs/app-task.png)
 
-Not there yet: starting a thread from the app (use `wb start`), picking which agent a message goes to, previews of artifacts and dev servers, the pipeline's Today and Inbox, and `solea://` links. GPUI needs a recent stable Rust (`rustup update`); on Linux also `libxkbcommon-x11-dev`, `libwayland-dev` and a Vulkan driver.
+Not there yet: starting a thread from the app (use `wb start`), picking which agent a message goes to, previews of artifacts and dev servers, the pipeline's Today and Inbox, and `solea://` links. GPUI needs Rust 1.100 or later; `rust-toolchain.toml` pins it, so rustup installs it on the first build; on Linux also `libxkbcommon-x11-dev`, `libwayland-dev` and a Vulkan driver.
 
 ## Configure
 
