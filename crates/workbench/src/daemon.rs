@@ -57,6 +57,9 @@ pub struct StartThread {
     /// An agent name from the config, such as `claude`, `codex` or `agy`.
     #[serde(default)]
     pub agent: Option<String>,
+    /// Where the worktree starts: the fetched default branch unless asked otherwise.
+    #[serde(default)]
+    pub base: worktree::Base,
 }
 
 impl Daemon {
@@ -187,10 +190,12 @@ impl Daemon {
             updated_at: now,
         };
         let session_id = new_id("ses");
+        let mut base_name = None;
         let (cwd, tree) = match &request.repo {
             Some(path) => {
                 let root = worktree::repo_root(Path::new(path))?;
-                let sha = worktree::head_sha(&root)?;
+                let (sha, from) = worktree::resolve_base(&root, &request.base)?;
+                base_name = Some(from);
                 let branch = format!("wb/{}", thread.id);
                 let place = self.config.worktrees().join(&thread.id).join(DEFAULT_ROLE);
                 let tree =
@@ -239,8 +244,11 @@ impl Daemon {
             &thread.id,
             NewEvent::new(EventType::SessionStarted, Actor::system())
                 .session(&session_id)
-                .summary(format!("{} started in {}", kind.label(), cwd.display()))
-                .data(json!({ "agent": agent_name, "role": DEFAULT_ROLE, "cwd": cwd })),
+                .summary(match &base_name {
+                    Some(from) => format!("{} started from {from} in {}", kind.label(), cwd.display()),
+                    None => format!("{} started in {}", kind.label(), cwd.display()),
+                })
+                .data(json!({ "agent": agent_name, "role": DEFAULT_ROLE, "cwd": cwd, "base": base_name })),
         )?;
 
         let (tx, rx) = mpsc::unbounded_channel();

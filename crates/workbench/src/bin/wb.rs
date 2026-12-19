@@ -7,6 +7,7 @@ use workbench::client::Daemon;
 use workbench::config::Config;
 use workbench::daemon::StartThread;
 use workbench::schema::{Event, EventType};
+use workbench::worktree::Base;
 
 #[derive(Parser)]
 #[command(
@@ -34,6 +35,12 @@ enum Command {
         /// Which agent from the config: claude, codex, agy, or one you added.
         #[arg(long, short)]
         agent: Option<String>,
+        /// Start from the commit your checkout is on, instead of the freshly fetched default branch.
+        #[arg(long, conflicts_with = "from")]
+        here: bool,
+        /// Start from this branch, tag or commit instead of the freshly fetched default branch.
+        #[arg(long)]
+        from: Option<String>,
         /// Start it and return without following it.
         #[arg(long, short)]
         detach: bool,
@@ -77,6 +84,8 @@ async fn main() -> Result<()> {
             repo,
             no_repo,
             agent,
+            here,
+            from,
             detach,
         } => {
             let repo = if no_repo {
@@ -84,7 +93,19 @@ async fn main() -> Result<()> {
             } else {
                 repo.or_else(current_repo)
             };
-            let thread = daemon.start(&StartThread { task, repo, agent }).await?;
+            let base = match (here, from) {
+                (true, _) => Base::Here,
+                (_, Some(name)) => Base::Ref(name),
+                _ => Base::Default,
+            };
+            let thread = daemon
+                .start(&StartThread {
+                    task,
+                    repo,
+                    agent,
+                    base,
+                })
+                .await?;
             println!("{}  {}", thread.id, thread.title);
             if !detach {
                 follow(&daemon, &thread.id, 0, true).await?;

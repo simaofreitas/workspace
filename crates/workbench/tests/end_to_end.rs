@@ -68,6 +68,7 @@ async fn a_thread_runs_in_its_worktree_and_waits_for_permission() {
             task: "add a greeting".into(),
             repo: Some(repo.path().to_string_lossy().into()),
             agent: Some("fake".into()),
+            base: Default::default(),
         })
         .await
         .unwrap();

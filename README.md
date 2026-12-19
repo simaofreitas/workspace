@@ -25,7 +25,7 @@ cd ~/code/solea                      # any git repository
 wb start "Fix the sort order on the route problems list"
 ```
 
-`wb` cuts a worktree from your current `HEAD` on a branch named `wb/<thread>/agent`, starts Claude Code there, and prints its work as it goes. When it asks permission (to edit a file, run a command), answer inline: `y`, `a` for always, or `n`. When its turn ends:
+`wb` fetches the repository's default branch (usually `origin/main`), cuts a worktree from it on a branch named `wb/<thread>/agent`, starts Claude Code there, and prints its work as it goes. Your own checkout is never touched. To build on what you have locally instead, use `--here` (your checkout's commit) or `--from <branch, tag or sha>`. When it asks permission (to edit a file, run a command), answer inline: `y`, `a` for always, or `n`. When its turn ends:
 
 ```sh
 wb say thr_k3m9pq2x7c1a "Also add a test for the empty list"
@@ -34,7 +34,7 @@ wb stop thr_k3m9pq2x7c1a
 
 | Command | What it does |
 | --- | --- |
-| `wb start "<task>"` | Start a thread in the current repository. `-a codex` or `-a agy` picks another agent, `--repo <path>` another repository, `--no-repo` a scratch folder, `-d` returns without following |
+| `wb start "<task>"` | Start a thread in the current repository, from its freshly fetched default branch. `--here` starts from your checkout's commit, `--from <ref>` from any branch, tag or sha. `-a codex` or `-a agy` picks another agent, `--repo <path>` another repository, `--no-repo` a scratch folder, `-d` returns without following |
 | `wb threads` | List threads, newest first, with their status and event count |
 | `wb watch <thread>` | Follow a thread live from the beginning, or `--after <seq>` |
 | `wb say <thread> "<text>"` | Send the agent a message and follow its next turn |
