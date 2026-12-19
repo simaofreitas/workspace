@@ -1,6 +1,7 @@
 //! The main window: threads, the selected thread, and its live event feed.
 
 use crate::bridge::{self, ToNet, ToUi};
+use crate::look::{self, Look};
 use futures::StreamExt;
 use gpui_kit::component::button::*;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -212,24 +213,30 @@ fn status_word(value: &impl serde::Serialize) -> String {
         .unwrap_or_default()
 }
 
-fn amber() -> Hsla {
-    rgb(0xf2b266).into()
+// Status colors come from the skin, so every theme file can set them.
+fn amber(theme: &Theme) -> Hsla {
+    theme.warning
 }
 
-fn green() -> Hsla {
-    rgb(0x4cc38a).into()
+fn green(theme: &Theme) -> Hsla {
+    theme.success
 }
 
-fn blue() -> Hsla {
-    rgb(0x7eb2ff).into()
+fn blue(theme: &Theme) -> Hsla {
+    theme.info
 }
 
-fn violet() -> Hsla {
-    rgb(0xc9a6ff).into()
+fn violet(theme: &Theme) -> Hsla {
+    theme.magenta
 }
 
-fn red() -> Hsla {
-    rgb(0xf07178).into()
+fn red(theme: &Theme) -> Hsla {
+    theme.danger
+}
+
+/// The border and fill of something waiting on the person, tinted from the warning color.
+fn waiting_border(theme: &Theme) -> Hsla {
+    theme.warning.opacity(0.45)
 }
 
 fn dot(color: Hsla) -> Div {
@@ -240,10 +247,10 @@ fn chip(text: impl Into<SharedString>, theme: &Theme) -> Div {
     div()
         .px_1p5()
         .py_0p5()
-        .rounded(px(4.))
+        .rounded(theme.radius * 0.75)
         .bg(theme.secondary)
         .text_xs()
-        .font_family("monospace")
+        .font_family(theme.mono_font_family.clone())
         .text_color(theme.muted_foreground)
         .child(text.into())
 }
@@ -261,11 +268,12 @@ fn section_label(text: impl Into<SharedString>, theme: &Theme) -> Div {
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let events = cx.global::<Look>().layout.events;
         v_flex()
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .text_sm()
+            .font_family(theme.font_family.clone())
             .child(self.render_bar(cx))
             .child(
                 h_flex()
@@ -273,27 +281,28 @@ impl Render for Workbench {
                     .min_h_0()
                     .child(self.render_sidebar(cx))
                     .child(self.render_thread(window, cx))
-                    .child(self.render_events(cx)),
+                    .when(events, |el| el.child(self.render_events(cx))),
             )
     }
 }
 
 impl Workbench {
     fn render_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+        let theme = cx.theme().clone();
+        let look = cx.global::<Look>().clone();
         let (color, text) = match &self.daemon {
-            Ok(url) if url.is_empty() => (amber(), "connecting…".to_string()),
+            Ok(url) if url.is_empty() => (amber(&theme), "connecting…".to_string()),
             Ok(url) => (
-                green(),
+                green(&theme),
                 format!("daemon · {}", url.trim_start_matches("http://")),
             ),
-            Err(error) => (red(), error.clone()),
+            Err(error) => (red(&theme), error.clone()),
         };
         h_flex()
-            .h(px(38.))
+            .h(look.space(38.).max(px(30.)))
             .flex_none()
-            .px_3()
-            .gap_3()
+            .px(look.space(12.))
+            .gap(look.space(12.))
             .border_b_1()
             .border_color(theme.border)
             .bg(theme.title_bar)
@@ -312,16 +321,41 @@ impl Workbench {
             .children(self.selected.as_ref().map(|id| {
                 div()
                     .text_xs()
-                    .font_family("monospace")
+                    .font_family(theme.mono_font_family.clone())
                     .text_color(theme.muted_foreground)
                     .child(format!("solea://thread/{id}"))
             }))
+            .children(look.error.clone().map(|error| {
+                div()
+                    .max_w(px(420.))
+                    .truncate()
+                    .text_xs()
+                    .text_color(red(&theme))
+                    .child(format!("config: {error}"))
+            }))
+            .child(
+                div()
+                    .id("skin")
+                    .px_2()
+                    .py_0p5()
+                    .rounded(theme.radius)
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .cursor_pointer()
+                    .hover(|el| el.bg(theme.secondary))
+                    .on_click(cx.listener(|_, _, _, cx| look::next_skin(cx)))
+                    .child(format!(
+                        "{} · {}",
+                        look.skin,
+                        if look.dark { "dark" } else { "light" }
+                    )),
+            )
             .child(
                 h_flex()
                     .gap_1p5()
                     .px_2()
                     .py_0p5()
-                    .rounded(px(6.))
+                    .rounded(theme.radius)
                     .border_1()
                     .border_color(theme.border)
                     .text_xs()
@@ -333,6 +367,7 @@ impl Workbench {
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let look = cx.global::<Look>().clone();
         let groups: [Group; 3] = [
             ("WAITING ON YOU", |t| t.status == ThreadStatus::Waiting),
             ("RUNNING", |t| {
@@ -347,12 +382,12 @@ impl Workbench {
         ];
         let mut column = v_flex()
             .id("sidebar")
-            .w(px(260.))
+            .w(px(look.layout.sidebar_width))
             .flex_none()
             .h_full()
             .overflow_y_scroll()
-            .p_2()
-            .gap_4()
+            .p(look.space(8.))
+            .gap(look.space(16.))
             .bg(theme.sidebar)
             .border_r_1()
             .border_color(theme.border)
@@ -360,7 +395,7 @@ impl Workbench {
                 div()
                     .px_2()
                     .py_1p5()
-                    .rounded(px(6.))
+                    .rounded(theme.radius)
                     .border_1()
                     .border_color(theme.border)
                     .text_color(theme.muted_foreground)
@@ -379,8 +414,8 @@ impl Workbench {
                 let id = thread.id.clone();
                 let selected = self.selected.as_ref() == Some(&thread.id);
                 let (sub_color, sub) = match thread.status {
-                    ThreadStatus::Waiting => (amber(), format!("waiting · {}", thread.kind)),
-                    ThreadStatus::Failed => (red(), format!("failed · {}", thread.kind)),
+                    ThreadStatus::Waiting => (amber(&theme), format!("waiting · {}", thread.kind)),
+                    ThreadStatus::Failed => (red(&theme), format!("failed · {}", thread.kind)),
                     ThreadStatus::Running | ThreadStatus::Queued => {
                         let stage = thread
                             .stages
@@ -403,9 +438,9 @@ impl Workbench {
                 group = group.child(
                     v_flex()
                         .id(SharedString::from(id.clone()))
-                        .px_2()
-                        .py_1p5()
-                        .rounded(px(6.))
+                        .px(look.space(8.))
+                        .py(look.space(6.))
+                        .rounded(theme.radius)
                         .when(selected, |el| el.bg(theme.sidebar_accent))
                         .hover(|el| el.bg(theme.sidebar_accent))
                         .cursor_pointer()
@@ -421,6 +456,7 @@ impl Workbench {
 
     fn render_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let look = cx.global::<Look>().clone();
         let Some(thread) = self.thread.clone() else {
             let text = match &self.daemon {
                 Err(error) => format!("The workbench daemon isn't running: {error}"),
@@ -497,17 +533,17 @@ impl Workbench {
             .flex_wrap()
             .children(thread.stages.iter().enumerate().map(|(i, stage)| {
                 let (color, word, border) = match stage.status {
-                    StageStatus::Done => (green(), "done", theme.border),
-                    StageStatus::Running => (blue(), "running", theme.border),
-                    StageStatus::Waiting => (amber(), "waiting", rgb(0x6b4a1e).into()),
-                    StageStatus::Failed => (red(), "failed", theme.border),
+                    StageStatus::Done => (green(&theme), "done", theme.border),
+                    StageStatus::Running => (blue(&theme), "running", theme.border),
+                    StageStatus::Waiting => (amber(&theme), "waiting", waiting_border(&theme)),
+                    StageStatus::Failed => (red(&theme), "failed", theme.border),
                     StageStatus::Skipped => (theme.muted_foreground, "skipped", theme.border),
                     StageStatus::Pending => (theme.muted_foreground, "pending", theme.border),
                 };
                 let gate_waiting =
                     stage.status == StageStatus::Running && questions.iter().any(|q| q.stage_gate);
                 let (color, word, border) = if gate_waiting {
-                    (amber(), "your approval", rgb(0x6b4a1e).into())
+                    (amber(&theme), "your approval", waiting_border(&theme))
                 } else {
                     (color, word, border)
                 };
@@ -515,9 +551,9 @@ impl Workbench {
                     .flex_1()
                     .min_w(px(140.))
                     .gap_2()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(8.))
+                    .px(look.space(12.))
+                    .py(look.space(8.))
+                    .rounded(theme.radius_lg)
                     .border_1()
                     .border_color(border)
                     .bg(theme.secondary)
@@ -539,11 +575,11 @@ impl Workbench {
                 .children(self.sessions.iter().map(|s| {
                     let state = status_word(&s.status);
                     let color = match state.as_str() {
-                        "done" => green(),
-                        "failed" => red(),
-                        "waiting" | "idle" => amber(),
+                        "done" => green(&theme),
+                        "failed" => red(&theme),
+                        "waiting" | "idle" => amber(&theme),
                         "stopped" => theme.muted_foreground,
-                        _ => blue(),
+                        _ => blue(&theme),
                     };
                     let place = s
                         .worktree
@@ -555,8 +591,8 @@ impl Workbench {
                         .flex_basis(px(0.))
                         .min_w(px(200.))
                         .gap_1()
-                        .p_3()
-                        .rounded(px(8.))
+                        .p(look.space(12.))
+                        .rounded(theme.radius_lg)
                         .border_1()
                         .border_color(theme.border)
                         .bg(theme.secondary)
@@ -582,7 +618,7 @@ impl Workbench {
                         .child(
                             div()
                                 .text_xs()
-                                .font_family("monospace")
+                                .font_family(theme.mono_font_family.clone())
                                 .text_color(theme.muted_foreground)
                                 .truncate()
                                 .child(place),
@@ -591,7 +627,7 @@ impl Workbench {
                             el.child(
                                 div()
                                     .text_xs()
-                                    .text_color(violet())
+                                    .text_color(violet(&theme))
                                     .child("blind to the other reviewers"),
                             )
                         })
@@ -600,15 +636,15 @@ impl Workbench {
         let asks = (!questions.is_empty()).then(|| {
             v_flex()
                 .gap_2()
-                .p_3()
-                .rounded(px(10.))
+                .p(look.space(12.))
+                .rounded(theme.radius_lg)
                 .border_1()
-                .border_color(rgb(0x6b4a1e))
-                .bg(rgb(0x1a1610))
+                .border_color(waiting_border(&theme))
+                .bg(theme.warning.opacity(0.07))
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(amber())
+                        .text_color(amber(&theme))
                         .child("Waiting on you"),
                 )
                 .children(questions.into_iter().map(|q| {
@@ -675,12 +711,12 @@ impl Workbench {
                     .map(|t| (t.trim().to_string(), theme.foreground)),
                 EventType::UserMessage => event.data["text"]
                     .as_str()
-                    .map(|t| (format!("> {}", t.trim()), rgb(0x8fd9ff).into())),
+                    .map(|t| (format!("> {}", t.trim()), theme.cyan)),
                 EventType::SessionTool => {
                     tool_line(event, &ended).map(|t| (t, theme.muted_foreground))
                 }
                 EventType::ArtifactCreated => {
-                    Some((format!("◆ published {}", event.summary), violet()))
+                    Some((format!("◆ published {}", event.summary), violet(&theme)))
                 }
                 _ => None,
             };
@@ -722,8 +758,8 @@ impl Workbench {
             .flex_1()
             .min_w_0()
             .h_full()
-            .p_4()
-            .gap_3()
+            .p(look.space(16.))
+            .gap(look.space(12.))
             .child(header)
             .when(!thread.stages.is_empty(), |el| el.child(stages))
             .child(sessions)
@@ -737,9 +773,9 @@ impl Workbench {
                 v_flex()
                     .flex_1()
                     .min_h_0()
-                    .p_3()
-                    .gap_2()
-                    .rounded(px(8.))
+                    .p(look.space(12.))
+                    .gap(look.space(8.))
+                    .rounded(theme.radius_lg)
                     .border_1()
                     .border_color(theme.border)
                     .child(
@@ -756,6 +792,7 @@ impl Workbench {
 
     fn render_events(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let look = cx.global::<Look>().clone();
         let last = self.events.last().map_or(0, |e| e.seq);
         let rows = self
             .events
@@ -774,9 +811,9 @@ impl Workbench {
                     .and_then(|v| v.as_str().map(str::to_string))
                     .unwrap_or_default();
                 let color = match e.kind {
-                    EventType::GateOpened => amber(),
-                    EventType::IntegrationEvent | EventType::ThreadShipped => blue(),
-                    EventType::ArtifactCreated => violet(),
+                    EventType::GateOpened => amber(&theme),
+                    EventType::IntegrationEvent | EventType::ThreadShipped => blue(&theme),
+                    EventType::ArtifactCreated => violet(&theme),
                     _ => theme.foreground,
                 };
                 let detail = if e.summary.is_empty() {
@@ -786,10 +823,10 @@ impl Workbench {
                 };
                 h_flex()
                     .gap_2()
-                    .px_3()
-                    .py_1()
+                    .px(look.space(12.))
+                    .py(look.space(4.))
                     .text_xs()
-                    .font_family("monospace")
+                    .font_family(theme.mono_font_family.clone())
                     .child(
                         div()
                             .w(px(26.))
@@ -806,7 +843,7 @@ impl Workbench {
                     )
             });
         v_flex()
-            .w(px(380.))
+            .w(px(look.layout.events_width))
             .flex_none()
             .h_full()
             .bg(theme.sidebar)
@@ -815,20 +852,20 @@ impl Workbench {
             .child(
                 h_flex()
                     .gap_2()
-                    .px_3()
-                    .py_2()
+                    .px(look.space(12.))
+                    .py(look.space(8.))
                     .border_b_1()
                     .border_color(theme.border)
                     .child(div().font_weight(FontWeight::SEMIBOLD).child("Events"))
                     .child(
                         div()
                             .text_xs()
-                            .font_family("monospace")
+                            .font_family(theme.mono_font_family.clone())
                             .text_color(theme.muted_foreground)
                             .child(format!("seq {last} · live")),
                     )
                     .child(div().flex_1())
-                    .child(dot(green())),
+                    .child(dot(green(&theme))),
             )
             .child(
                 v_flex()

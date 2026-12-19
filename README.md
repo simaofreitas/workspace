@@ -84,6 +84,43 @@ Threads waiting on you, running and done are on the left. The selected thread is
 
 ![A task thread asking permission](docs/app-task.png)
 
+### Skins and app settings
+
+![The four built-in skins: Workbench, Harbor, Plum and Graphite light](docs/app-skins.png)
+
+The app's look comes from the `app:` section of the same `config.yaml`. The app watches the file and `~/.workbench/themes/`, so a change shows up within a second, without a restart. If a change has a mistake, the app keeps its current look and shows the error in the title bar. Clicking the skin name in the title bar cycles through the skins for the current run, without saving.
+
+```yaml
+app:
+  skin: plum                 # workbench (default), harbor, plum, graphite, or a file in ~/.workbench/themes/
+  mode: system               # dark (default), light, or system to follow the OS
+  density: comfortable       # compact, comfortable or spacious; harbor defaults to compact, plum to spacious
+  font:
+    family: Inter
+    size: 14                 # base size; everything else scales from it
+    mono_family: JetBrains Mono
+    mono_size: 12
+  radius: 8                  # corner radius in pixels
+  colors:                    # any theme-file color key, laid over the skin
+    primary.background: "#ff5c8a"
+    warning.background: "#f2b266"   # also "waiting on you"
+  layout:
+    sidebar_width: 260
+    events: true             # the live events column on the right
+    events_width: 380
+  # dark_theme: Harbor Dark  # exact theme names, to mix skins
+  # light_theme: Graphite Light
+```
+
+| Skin | Feel |
+| --- | --- |
+| `workbench` | The original look: neutral greys and warm status colors |
+| `harbor` | Editor style, like Zed's One theme: cool blue-grey, dense, small corners |
+| `plum` | Chat style, like T3 Chat: plum with a pink accent, roomy, rounded |
+| `graphite` | Studio style, like Conductor: near-black or paper white, monochrome, calm |
+
+A skin is a GPUI Kit theme file ([schema](https://github.com/longbridge/gpui-kit/raw/refs/heads/main/.theme-schema.json)): a JSON theme set holding a dark and a light theme. To make your own, copy one from `crates/workbench-app/themes/` to `~/.workbench/themes/<name>.json`, change the colors, and set `skin: <name>`. Status colors come from `success`, `warning`, `danger`, `info` and `base.magenta` / `base.cyan`.
+
 Not there yet: starting a thread from the app (use `wb start`), picking which agent a message goes to, previews of artifacts and dev servers, the pipeline's Today and Inbox, and `solea://` links. GPUI needs Rust 1.100 or later; `rust-toolchain.toml` pins it, so rustup installs it on the first build; on Linux also `libxkbcommon-x11-dev`, `libwayland-dev` and a Vulkan driver.
 
 ## Configure
