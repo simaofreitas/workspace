@@ -69,6 +69,23 @@ wb ship thr_b                        # stacked on thr_a's PR, with gh stack link
 
 Worktrees live under `~/.workbench/worktrees/<thread>/<stage>-<role>`: inspect them, run them, or open them in Zed.
 
+## Desktop app (early)
+
+![A review thread waiting for approval](docs/app-review.png)
+
+`crates/workbench-app` is the GPUI app, built on [GPUI Kit](https://gpui-kit.com). It talks to the same daemon as `wb`, so the two can be used side by side:
+
+```sh
+cargo install --path crates/workbench-app     # installs wb-app beside wb
+wb-app                                         # or wb-app thr_k3m9pq2x7c1a to open on a thread
+```
+
+Threads waiting on you, running and done are on the left. The selected thread is in the middle: its stages, each agent with its worktree, the questions waiting for you with their buttons, and the conversation with a box to message the agent. Its live events are on the right. Ship and Stop do what `wb ship` and `wb stop` do. It starts the daemon through `wb` if it isn't running.
+
+![A task thread asking permission](docs/app-task.png)
+
+Not there yet: starting a thread from the app (use `wb start`), picking which agent a message goes to, previews of artifacts and dev servers, the pipeline's Today and Inbox, and `solea://` links. GPUI needs a recent stable Rust (`rustup update`); on Linux also `libxkbcommon-x11-dev`, `libwayland-dev` and a Vulkan driver.
+
 ## Configure
 
 Optional, in `~/.workbench/config.yaml` (or `$WB_HOME/config.yaml`):

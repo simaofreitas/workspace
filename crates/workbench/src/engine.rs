@@ -67,7 +67,11 @@ async fn run_stages(
         }
         daemon.set_stage(thread, index, StageStatus::Running);
         if stage.gate {
-            if !daemon.stage_gate(thread, &stage.name).await {
+            let question = match plan.stages.get(index + 1) {
+                Some(next) => format!("Approve the work so far and start {}?", next.name),
+                None => "Approve the work and finish the thread?".to_string(),
+            };
+            if !daemon.stage_gate(thread, &stage.name, &question).await {
                 daemon.set_stage(thread, index, StageStatus::Skipped);
                 return Ok(false);
             }

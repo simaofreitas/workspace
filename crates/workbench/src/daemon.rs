@@ -337,7 +337,7 @@ impl Daemon {
     }
 
     /// Ask the person to approve a stage before the thread goes on. Resolves to whether they did.
-    pub async fn stage_gate(&self, thread: &str, stage: &str) -> bool {
+    pub async fn stage_gate(&self, thread: &str, stage: &str, question: &str) -> bool {
         let gate = new_id("gat");
         let (tx, rx) = oneshot::channel();
         self.open_gate(
@@ -355,7 +355,7 @@ impl Daemon {
         let _ = self.emit(
             thread,
             NewEvent::new(EventType::GateOpened, Actor::system())
-                .summary(format!("Approve {stage}?"))
+                .summary(question)
                 .data(json!({
                     "gate": gate,
                     "stage": stage,

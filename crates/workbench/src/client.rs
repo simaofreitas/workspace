@@ -39,6 +39,12 @@ impl Daemon {
 
     /// Start the daemon in the background if it isn't running, and wait for it to answer.
     pub async fn ensure_running(&self, config: &Config) -> Result<()> {
+        self.ensure_running_with(config, &std::env::current_exe()?)
+            .await
+    }
+
+    /// The same, starting the daemon with the given `wb` binary.
+    pub async fn ensure_running_with(&self, config: &Config, wb: &std::path::Path) -> Result<()> {
         if self.is_up().await {
             return Ok(());
         }
@@ -47,7 +53,7 @@ impl Daemon {
             .create(true)
             .append(true)
             .open(config.log_path())?;
-        let mut command = std::process::Command::new(std::env::current_exe()?);
+        let mut command = std::process::Command::new(wb);
         command
             .arg("daemon")
             .stdin(std::process::Stdio::null())
