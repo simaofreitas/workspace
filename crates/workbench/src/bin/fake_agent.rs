@@ -11,8 +11,8 @@ use agent_client_protocol::v1::schema::{
     AgentCapabilities, ContentBlock, ContentChunk, InitializeRequest, InitializeResponse,
     McpServer, NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind,
     PromptRequest, PromptResponse, RequestPermissionOutcome, RequestPermissionRequest,
-    SessionNotification, SessionUpdate, StopReason, TextContent, ToolCallUpdate,
-    ToolCallUpdateFields,
+    SessionNotification, SessionUpdate, StopReason, TextContent, ToolCall, ToolCallStatus,
+    ToolCallUpdate, ToolCallUpdateFields, ToolKind,
 };
 use agent_client_protocol::{Agent, Result, Stdio};
 use serde_json::{Value, json};
@@ -93,6 +93,21 @@ async fn main() -> Result<()> {
                             .await
                             .unwrap_or_else(|e| e.to_string());
                         connection.send_notification(SessionNotification::new(session.clone(), say(&format!("Saw: {seen}\n\n"))))?;
+                    }
+                    for update in [
+                        SessionUpdate::ToolCall(ToolCall::new("look-1", "Terminal").kind(ToolKind::Execute)),
+                        SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                            "look-1",
+                            ToolCallUpdateFields::new()
+                                .status(ToolCallStatus::InProgress)
+                                .raw_input(serde_json::json!({ "command": "ls -a" })),
+                        )),
+                        SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                            "look-1",
+                            ToolCallUpdateFields::new().status(ToolCallStatus::Completed),
+                        )),
+                    ] {
+                        connection.send_notification(SessionNotification::new(session.clone(), update))?;
                     }
                     let request = RequestPermissionRequest::new(
                         session.clone(),

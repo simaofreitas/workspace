@@ -10,11 +10,12 @@ use agent_client_protocol::v1::schema::{
     CancelNotification, ContentBlock, InitializeRequest, McpServer, McpServerStdio,
     NewSessionRequest, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
     RequestPermissionResponse, SelectedPermissionOutcome, SessionNotification, SessionUpdate,
-    TextContent,
+    TextContent, ToolCallStatus,
 };
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client};
 use anyhow::{Context, Result, anyhow};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -72,6 +73,8 @@ pub async fn run(
         thread: thread.into(),
         session: session.into(),
         text: Arc::new(Mutex::new(Pending::default())),
+        tools: Arc::default(),
+        cwd: cwd.to_path_buf(),
         auto_allow: options.auto_allow,
     };
     let mcp_servers: Vec<McpServer> = options
@@ -210,7 +213,19 @@ struct Recorder {
     thread: String,
     session: String,
     text: Arc<Mutex<Pending>>,
+    tools: Arc<Mutex<HashMap<String, ToolState>>>,
+    cwd: PathBuf,
     auto_allow: bool,
+}
+
+/// What is known so far about a tool call: agents fill in the input and title after the first notice.
+#[derive(Default)]
+struct ToolState {
+    title: String,
+    kind: Value,
+    input: Option<Value>,
+    location: Option<PathBuf>,
+    started: bool,
 }
 
 impl Recorder {
@@ -224,21 +239,32 @@ impl Recorder {
             SessionUpdate::AgentMessageChunk(chunk) => self.add(text_of(&chunk.content), false),
             SessionUpdate::AgentThoughtChunk(chunk) => self.add(text_of(&chunk.content), true),
             SessionUpdate::ToolCall(call) => {
-                self.flush();
-                self.file(NewEvent::new(EventType::SessionTool, Actor::session(&self.session)).summary(&call.title).data(
-                    json!({ "tool_call": call.tool_call_id.to_string(), "kind": to_value(&call.kind), "status": to_value(&call.status) }),
-                ));
+                let state = ToolState {
+                    title: call.title.clone(),
+                    kind: to_value(&call.kind),
+                    input: call.raw_input.clone(),
+                    location: call.locations.first().map(|l| l.path.clone()),
+                    started: false,
+                };
+                self.track(call.tool_call_id.to_string(), state, Some(call.status));
             }
             SessionUpdate::ToolCallUpdate(update) => {
-                let Some(status) = update.fields.status else {
-                    return;
-                };
-                self.flush();
-                self.file(
-                    NewEvent::new(EventType::SessionTool, Actor::session(&self.session))
-                        .summary(update.fields.title.clone().unwrap_or_default())
-                        .data(json!({ "tool_call": update.tool_call_id.to_string(), "status": to_value(&status) })),
-                );
+                let id = update.tool_call_id.to_string();
+                let fields = update.fields;
+                let mut state = self.tools.lock().unwrap().remove(&id).unwrap_or_default();
+                if let Some(title) = fields.title {
+                    state.title = title;
+                }
+                if let Some(kind) = fields.kind {
+                    state.kind = to_value(&kind);
+                }
+                if fields.raw_input.is_some() {
+                    state.input = fields.raw_input;
+                }
+                if let Some(location) = fields.locations.and_then(|l| l.into_iter().next()) {
+                    state.location = Some(location.path);
+                }
+                self.track(id, state, fields.status);
             }
             SessionUpdate::Plan(plan) => {
                 self.flush();
@@ -255,6 +281,38 @@ impl Recorder {
             }
             _ => {}
         }
+    }
+
+    /// Record a tool call once when it starts, as soon as there is something to say about it, and once when it ends.
+    fn track(&self, id: String, mut state: ToolState, status: Option<ToolCallStatus>) {
+        let ended = match status {
+            Some(ToolCallStatus::Completed) => Some("done"),
+            Some(ToolCallStatus::Failed) => Some("failed"),
+            _ => None,
+        };
+        let detail = tool_detail(&state, &self.cwd);
+        let ready = detail.is_some()
+            || ended.is_some()
+            || matches!(status, Some(ToolCallStatus::InProgress));
+        if !state.started && ready {
+            state.started = true;
+            self.file_tool(&id, &state, detail.as_deref(), "running");
+        }
+        match ended {
+            Some(end) => self.file_tool(&id, &state, detail.as_deref(), end),
+            None => {
+                self.tools.lock().unwrap().insert(id, state);
+            }
+        }
+    }
+
+    fn file_tool(&self, id: &str, state: &ToolState, detail: Option<&str>, status: &str) {
+        self.flush();
+        self.file(
+            NewEvent::new(EventType::SessionTool, Actor::session(&self.session))
+                .summary(tool_name(&state.title))
+                .data(json!({ "tool_call": id, "kind": state.kind, "detail": detail, "status": status })),
+        );
     }
 
     fn add(&self, text: String, thought: bool) {
@@ -432,6 +490,73 @@ fn shell_words(command: &str) -> Result<Vec<String>> {
     Ok(words)
 }
 
+/// The tool's name, without the command some agents put in the title.
+fn tool_name(title: &str) -> String {
+    let title = title.trim();
+    if title.starts_with('`') || title.is_empty() {
+        "Terminal".into()
+    } else {
+        title.to_string()
+    }
+}
+
+/// The one thing worth showing about a tool call: its command, file, pattern, query or address, on one line.
+fn tool_detail(state: &ToolState, cwd: &Path) -> Option<String> {
+    let title = state.title.trim();
+    let from_title = title
+        .strip_prefix('`')
+        .and_then(|t| t.strip_suffix('`'))
+        .map(str::to_string);
+    let from_input = state.input.as_ref().and_then(|input| {
+        [
+            "command",
+            "file_path",
+            "notebook_path",
+            "path",
+            "pattern",
+            "query",
+            "url",
+            "skill",
+            "id",
+            "issueId",
+            "description",
+        ]
+        .iter()
+        .find_map(|key| {
+            input
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|v| !v.trim().is_empty())
+        })
+        .map(str::to_string)
+    });
+    let from_location = state
+        .location
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned());
+    let detail = from_title.or(from_input).or(from_location)?;
+    let detail = relative(&detail, cwd);
+    let line = detail.lines().next().unwrap_or("").trim();
+    let title_names_it = title.contains(' ') && !title.starts_with('`') && title.contains(line);
+    if line.is_empty() || title_names_it {
+        return None;
+    }
+    let mut short: String = line.chars().take(90).collect();
+    if line.chars().count() > 90 || detail.lines().nth(1).is_some() {
+        short.push('…');
+    }
+    Some(short)
+}
+
+fn relative(text: &str, cwd: &Path) -> String {
+    let root = cwd.to_string_lossy();
+    if root.is_empty() {
+        return text.to_string();
+    }
+    text.replace(&format!("{root}/"), "")
+        .replace(root.as_ref(), ".")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -451,5 +576,43 @@ mod tests {
         assert_eq!(take_ready(&mut buffer).as_deref(), Some("First line.\n\n"));
         assert_eq!(buffer, "Second start");
         assert_eq!(take_ready(&mut buffer), None);
+    }
+
+    fn tool(title: &str, input: Value) -> ToolState {
+        ToolState {
+            title: title.into(),
+            input: Some(input),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn tool_lines_show_the_command_or_file_once() {
+        let cwd = Path::new("/w/t");
+        let bash = tool(
+            "Terminal",
+            json!({ "command": "rg -n sort apps/web", "description": "Find sorts" }),
+        );
+        assert_eq!(
+            tool_detail(&bash, cwd).as_deref(),
+            Some("rg -n sort apps/web")
+        );
+        let titled = tool("`cargo test\nmore`", json!({}));
+        assert_eq!(tool_name(&titled.title), "Terminal");
+        assert_eq!(tool_detail(&titled, cwd).as_deref(), Some("cargo test…"));
+        let read = tool("Read", json!({ "file_path": "/w/t/core/routes.py" }));
+        assert_eq!(tool_detail(&read, cwd).as_deref(), Some("core/routes.py"));
+        let named = tool(
+            "Read core/routes.py",
+            json!({ "file_path": "/w/t/core/routes.py" }),
+        );
+        assert_eq!(tool_detail(&named, cwd), None);
+        let nothing = ToolState {
+            title: "Terminal".into(),
+            ..Default::default()
+        };
+        assert_eq!(tool_detail(&nothing, cwd), None);
+        let long = tool("Terminal", json!({ "command": "ls\nwc -l" }));
+        assert_eq!(tool_detail(&long, cwd).as_deref(), Some("ls…"));
     }
 }

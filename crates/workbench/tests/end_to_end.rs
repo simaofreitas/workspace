@@ -174,6 +174,25 @@ async fn a_task_thread_runs_in_its_worktree_asks_permission_and_publishes() {
             .all(|(i, e)| e.seq == i as u64 + 1),
         "events are numbered without gaps"
     );
+    let tools: Vec<(&str, &str, &str)> = events
+        .iter()
+        .filter(|e| e.kind == EventType::SessionTool)
+        .map(|e| {
+            (
+                e.summary.as_str(),
+                e.data["detail"].as_str().unwrap_or(""),
+                e.data["status"].as_str().unwrap_or(""),
+            )
+        })
+        .collect();
+    assert_eq!(
+        &tools[..2],
+        &[
+            ("Terminal", "ls -a", "running"),
+            ("Terminal", "ls -a", "done")
+        ],
+        "a tool call is recorded when it starts, with its command, and when it ends"
+    );
 
     // A message starts another turn, which asks again; stopping ends the thread, keeping its work on the branch.
     let before = client.thread(&thread.id).await.unwrap().thread.seq;
