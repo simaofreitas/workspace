@@ -1,8 +1,8 @@
 //! The CLI's side of the daemon's API, including following a thread's live feed.
 
 use crate::config::Config;
-use crate::daemon::StartThread;
-use crate::schema::{Event, Session, Thread};
+use crate::daemon::{Shipped, StartThread};
+use crate::schema::{Artifact, Event, Session, Thread};
 use anyhow::{Context, Result, bail};
 use futures::StreamExt;
 use serde::Deserialize;
@@ -90,15 +90,34 @@ impl Daemon {
             .await
     }
 
-    pub async fn say(&self, thread: &str, text: &str) -> Result<()> {
+    pub async fn say(&self, thread: &str, role: Option<&str>, text: &str) -> Result<()> {
+        let body = serde_json::json!({ "text": text, "role": role });
         let _: serde_json::Value = self
             .send(
                 self.http
                     .post(format!("{}/threads/{thread}/say", self.base))
-                    .json(&serde_json::json!({ "text": text })),
+                    .json(&body),
             )
             .await?;
         Ok(())
+    }
+
+    pub async fn ship(&self, thread: &str, ready: bool) -> Result<Shipped> {
+        let body = serde_json::json!({ "ready": ready });
+        self.send(
+            self.http
+                .post(format!("{}/threads/{thread}/ship", self.base))
+                .json(&body),
+        )
+        .await
+    }
+
+    pub async fn artifacts(&self, thread: &str) -> Result<Vec<Artifact>> {
+        self.send(
+            self.http
+                .get(format!("{}/threads/{thread}/artifacts", self.base)),
+        )
+        .await
     }
 
     pub async fn stop(&self, thread: &str) -> Result<()> {

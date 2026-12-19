@@ -1,19 +1,21 @@
-//! One agent session over ACP: start the agent in its worktree, send the task, turn its updates into events, and put
-//! its permission requests to a person. After each turn the session waits for the person's next message or a stop.
+//! One agent session over ACP: start the agent in its worktree with the workbench MCP server, send the prompt, turn
+//! its updates into events, and put its permission requests to a person. After a turn the session either ends (one-turn
+//! roles) or waits for the person's next message or a stop.
 
 use crate::daemon::{Daemon, Input, PendingGate};
 use crate::schema::{Actor, EventType, NewEvent, SessionStatus, ThreadStatus, new_id};
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ContentBlock, InitializeRequest, NewSessionRequest, PromptRequest,
-    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SelectedPermissionOutcome, SessionNotification, SessionUpdate, TextContent,
+    CancelNotification, ContentBlock, InitializeRequest, McpServer, McpServerStdio,
+    NewSessionRequest, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, SelectedPermissionOutcome, SessionNotification, SessionUpdate,
+    TextContent,
 };
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client};
 use anyhow::{Context, Result, anyhow};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
@@ -25,15 +27,36 @@ const FLUSH_AT: usize = 600;
 /// Code bills the API instead of the person's plan.
 const LAUNCH: &str = "unset ANTHROPIC_API_KEY; cd \"$1\" || exit 1; shift; exec \"$@\"";
 
-/// Run the session until the agent's process ends or a person stops it. Returns the last stop reason.
+/// How a session runs.
+#[derive(Debug, Clone, Default)]
+pub struct RunOptions {
+    /// End the session when the agent's first turn ends, unless a person's message is waiting. Otherwise it stays open
+    /// for `wb say` until stopped.
+    pub one_turn: bool,
+    /// Answer permission requests with "allow once" without asking.
+    pub auto_allow: bool,
+    /// The workbench MCP server to give the agent, for publishing and reading artifacts.
+    pub mcp: Option<McpLaunch>,
+}
+
+#[derive(Debug, Clone)]
+pub struct McpLaunch {
+    pub command: PathBuf,
+    pub args: Vec<String>,
+}
+
+/// Run the session until the agent's process ends, its one turn ends, or a person stops it. Returns the last stop
+/// reason, or `stopped`.
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     daemon: Arc<Daemon>,
     thread: &str,
     session: &str,
     command: &str,
     cwd: &Path,
-    task: &str,
+    prompt: &str,
     mut inbox: mpsc::UnboundedReceiver<Input>,
+    options: RunOptions,
 ) -> Result<String> {
     let words = shell_words(command)?;
     let agent = AcpAgent::new(
@@ -44,17 +67,27 @@ pub async fn run(
             .arg(cwd.to_string_lossy())
             .args(words),
     );
-    let text = Arc::new(Mutex::new(Pending::default()));
     let recorder = Recorder {
         daemon: daemon.clone(),
         thread: thread.into(),
         session: session.into(),
-        text,
+        text: Arc::new(Mutex::new(Pending::default())),
+        auto_allow: options.auto_allow,
     };
+    let mcp_servers: Vec<McpServer> = options
+        .mcp
+        .iter()
+        .map(|m| {
+            McpServer::Stdio(
+                McpServerStdio::new("workbench", m.command.clone()).args(m.args.clone()),
+            )
+        })
+        .collect();
+    let one_turn = options.one_turn;
 
     let on_update = recorder.clone();
     let on_permission = recorder.clone();
-    let task = task.to_string();
+    let prompt = prompt.to_string();
     let cwd = cwd.to_path_buf();
     // Set when a person stops the session, so the agent's exit after its input closes doesn't count as a failure.
     let stopping = Arc::new(AtomicBool::new(false));
@@ -71,6 +104,13 @@ pub async fn run(
         )
         .on_receive_request(
             async move |request: RequestPermissionRequest, responder, cx| {
+                if on_permission.auto_allow
+                    && let Some(option) = on_permission.allow_once(&request)
+                {
+                    return responder.respond(RequestPermissionResponse::new(
+                        RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(option)),
+                    ));
+                }
                 let (tx, rx) = oneshot::channel();
                 on_permission.open_gate(&request, tx);
                 cx.spawn(async move {
@@ -90,7 +130,7 @@ pub async fn run(
                 .block_task()
                 .await?;
             let created = cx
-                .send_request(NewSessionRequest::new(cwd))
+                .send_request(NewSessionRequest::new(cwd).mcp_servers(mcp_servers))
                 .block_task()
                 .await?;
             let acp_session = created.session_id;
@@ -101,15 +141,10 @@ pub async fn run(
                     s.acp_session = Some(acp_session.to_string());
                 });
 
-            let mut next = Some(task);
+            let mut next = Some(prompt);
             let mut last = String::from("end_turn");
             while let Some(message) = next.take() {
-                recorder.daemon.set_status(
-                    &recorder.thread,
-                    &recorder.session,
-                    ThreadStatus::Running,
-                    SessionStatus::Working,
-                );
+                recorder.status(ThreadStatus::Running, SessionStatus::Working);
                 let prompt = cx
                     .send_request(PromptRequest::new(
                         acp_session.clone(),
@@ -134,21 +169,24 @@ pub async fn run(
                 };
                 recorder.flush();
                 last = stop_reason(&response?.stop_reason);
-                if next.is_none() {
-                    recorder.daemon.set_status(
-                        &recorder.thread,
-                        &recorder.session,
-                        ThreadStatus::Waiting,
-                        SessionStatus::Idle,
-                    );
-                    next = match inbox.recv().await {
-                        Some(Input::Say(text)) => Some(text),
-                        Some(Input::Stop) | None => {
-                            stop_flag.store(true, Ordering::SeqCst);
-                            return Ok("stopped".to_string());
-                        }
-                    };
+                if next.is_some() {
+                    continue;
                 }
+                if one_turn {
+                    if let Ok(Input::Say(text)) = inbox.try_recv() {
+                        next = Some(text);
+                        continue;
+                    }
+                    break;
+                }
+                recorder.status(ThreadStatus::Waiting, SessionStatus::Idle);
+                next = match inbox.recv().await {
+                    Some(Input::Say(text)) => Some(text),
+                    Some(Input::Stop) | None => {
+                        stop_flag.store(true, Ordering::SeqCst);
+                        return Ok("stopped".to_string());
+                    }
+                };
             }
             Ok(last)
         })
@@ -172,20 +210,24 @@ struct Recorder {
     thread: String,
     session: String,
     text: Arc<Mutex<Pending>>,
+    auto_allow: bool,
 }
 
 impl Recorder {
+    fn status(&self, thread: ThreadStatus, session: SessionStatus) {
+        self.daemon
+            .set_status(&self.thread, &self.session, thread, session);
+    }
+
     fn update(&self, update: SessionUpdate) {
         match update {
             SessionUpdate::AgentMessageChunk(chunk) => self.add(text_of(&chunk.content), false),
             SessionUpdate::AgentThoughtChunk(chunk) => self.add(text_of(&chunk.content), true),
             SessionUpdate::ToolCall(call) => {
                 self.flush();
-                self.file(
-                    NewEvent::new(EventType::SessionTool, Actor::session(&self.session))
-                        .summary(&call.title)
-                        .data(json!({ "tool_call": call.tool_call_id.to_string(), "kind": to_value(&call.kind), "status": to_value(&call.status) })),
-                );
+                self.file(NewEvent::new(EventType::SessionTool, Actor::session(&self.session)).summary(&call.title).data(
+                    json!({ "tool_call": call.tool_call_id.to_string(), "kind": to_value(&call.kind), "status": to_value(&call.status) }),
+                ));
             }
             SessionUpdate::ToolCallUpdate(update) => {
                 let Some(status) = update.fields.status else {
@@ -263,6 +305,28 @@ impl Recorder {
         }
     }
 
+    /// The request's "allow once" option, recorded as decided by the role's config.
+    fn allow_once(&self, request: &RequestPermissionRequest) -> Option<String> {
+        let option = request
+            .options
+            .iter()
+            .find(|o| to_value(&o.kind).as_str() == Some("allow_once"))
+            .map(|o| o.option_id.to_string())?;
+        self.flush();
+        let title = request
+            .tool_call
+            .fields
+            .title
+            .clone()
+            .unwrap_or_else(|| "permission".into());
+        self.file(
+            NewEvent::new(EventType::GateDecided, Actor::system())
+                .summary(format!("auto-allowed: {title}"))
+                .data(json!({ "option": option, "auto": true })),
+        );
+        Some(option)
+    }
+
     fn open_gate(
         &self,
         request: &RequestPermissionRequest,
@@ -291,22 +355,15 @@ impl Recorder {
             PendingGate {
                 thread: self.thread.clone(),
                 session: self.session.clone(),
-                options: options.clone(),
+                options,
                 answer,
             },
         );
-        self.file(
-            NewEvent::new(EventType::GateOpened, Actor::session(&self.session)).summary(&title).data(json!({
-                "gate": gate,
-                "options": request.options.iter().map(|o| json!({ "id": o.option_id.to_string(), "name": o.name, "kind": to_value(&o.kind) })).collect::<Vec<_>>(),
-            })),
-        );
-        self.daemon.set_status(
-            &self.thread,
-            &self.session,
-            ThreadStatus::Waiting,
-            SessionStatus::Waiting,
-        );
+        self.file(NewEvent::new(EventType::GateOpened, Actor::session(&self.session)).summary(&title).data(json!({
+            "gate": gate,
+            "options": request.options.iter().map(|o| json!({ "id": o.option_id.to_string(), "name": o.name, "kind": to_value(&o.kind) })).collect::<Vec<_>>(),
+        })));
+        self.status(ThreadStatus::Waiting, SessionStatus::Waiting);
     }
 }
 

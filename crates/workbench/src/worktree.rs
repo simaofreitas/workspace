@@ -32,7 +32,17 @@ pub enum Base {
 /// The commit a thread starts from, and how it was found, as `origin/main` or `HEAD`.
 pub fn resolve_base(repo: &Path, base: &Base) -> Result<(String, String)> {
     match base {
-        Base::Here => Ok((head_sha(repo)?, "HEAD".into())),
+        Base::Here => {
+            let branch = git(repo, &["branch", "--show-current"]).unwrap_or_default();
+            Ok((
+                head_sha(repo)?,
+                if branch.is_empty() {
+                    "HEAD".into()
+                } else {
+                    branch
+                },
+            ))
+        }
         Base::Ref(name) => Ok((
             git(
                 repo,
@@ -68,6 +78,127 @@ pub fn resolve_base(repo: &Path, base: &Base) -> Result<(String, String)> {
             ))
         }
     }
+}
+
+/// Make `branch` point at `sha`, creating it if needed.
+pub fn set_branch(repo: &Path, branch: &str, sha: &str) -> Result<()> {
+    git(repo, &["branch", "--force", branch, sha]).map(|_| ())
+}
+
+pub fn branch_head(repo: &Path, branch: &str) -> Result<String> {
+    git(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("refs/heads/{branch}^{{commit}}"),
+        ],
+    )
+}
+
+/// Commit everything changed in a worktree that its agent left uncommitted. Returns whether anything was.
+pub fn commit_all(worktree: &Path, message: &str) -> Result<bool> {
+    git(worktree, &["add", "--all"])?;
+    if git(worktree, &["diff", "--cached", "--quiet"]).is_ok() {
+        return Ok(false);
+    }
+    git(
+        worktree,
+        &[
+            "-c",
+            "user.name=workbench",
+            "-c",
+            "user.email=workbench@localhost",
+            "commit",
+            "--quiet",
+            "-m",
+            message,
+        ],
+    )?;
+    Ok(true)
+}
+
+/// Bring a session's commits into the thread's branch: a fast-forward when the thread hasn't moved, else a merge made
+/// in `scratch`, a worktree on the thread branch made for the purpose. A conflict leaves the thread branch as it was.
+pub fn integrate(
+    repo: &Path,
+    thread_branch: &str,
+    session_branch: &str,
+    scratch: &Path,
+) -> Result<()> {
+    let thread_head = branch_head(repo, thread_branch)?;
+    let session_head = branch_head(repo, session_branch)?;
+    if thread_head == session_head
+        || git(
+            repo,
+            &["merge-base", "--is-ancestor", &session_head, &thread_head],
+        )
+        .is_ok()
+    {
+        return Ok(());
+    }
+    // Once the scratch worktree has the thread branch checked out, git won't move the branch from outside it.
+    if !scratch.exists()
+        && git(
+            repo,
+            &["merge-base", "--is-ancestor", &thread_head, &session_head],
+        )
+        .is_ok()
+    {
+        return set_branch(repo, thread_branch, &session_head);
+    }
+    if !scratch.exists() {
+        if let Some(parent) = scratch.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        git(
+            repo,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                &scratch.to_string_lossy(),
+                thread_branch,
+            ],
+        )?;
+    }
+    let merged = git(
+        scratch,
+        &[
+            "-c",
+            "user.name=workbench",
+            "-c",
+            "user.email=workbench@localhost",
+            "merge",
+            "--no-edit",
+            "--quiet",
+            session_branch,
+        ],
+    );
+    if let Err(error) = merged {
+        let _ = git(scratch, &["merge", "--abort"]);
+        bail!("{session_branch} conflicts with {thread_branch}: {error:#}");
+    }
+    Ok(())
+}
+
+pub fn push(repo: &Path, branch: &str) -> Result<()> {
+    git(
+        repo,
+        &[
+            "push",
+            "--quiet",
+            "--set-upstream",
+            "origin",
+            &format!("{branch}:{branch}"),
+        ],
+    )
+    .map(|_| ())
+}
+
+/// The remote's default branch name, such as `main`, if the repository has an `origin`.
+pub fn trunk(repo: &Path) -> Option<String> {
+    default_branch(repo).map(|(_, branch)| branch)
 }
 
 /// The remote and branch `origin/HEAD` points at, else `origin/main` or `origin/master` if they exist.
@@ -187,7 +318,7 @@ mod tests {
         );
         assert_eq!(
             resolve_base(&local, &Base::Here).unwrap(),
-            (mine.clone(), "HEAD".to_string())
+            (mine.clone(), "my-work".to_string())
         );
         assert_eq!(
             resolve_base(&local, &Base::Ref("my-work".into()))
@@ -195,6 +326,32 @@ mod tests {
                 .0,
             mine
         );
+    }
+
+    #[test]
+    fn sessions_fast_forward_or_merge_into_the_thread_branch() {
+        let repo = tempfile::tempdir().unwrap();
+        init_repo(repo.path());
+        let base = head_sha(repo.path()).unwrap();
+        set_branch(repo.path(), "wb/t", &base).unwrap();
+        let place = tempfile::tempdir().unwrap();
+        let a = create(repo.path(), &place.path().join("a"), "wbs/t/a", &base).unwrap();
+        let b = create(repo.path(), &place.path().join("b"), "wbs/t/b", &base).unwrap();
+        std::fs::write(Path::new(&a.path).join("a.txt"), "a").unwrap();
+        std::fs::write(Path::new(&b.path).join("b.txt"), "b").unwrap();
+        assert!(commit_all(Path::new(&a.path), "a").unwrap());
+        assert!(commit_all(Path::new(&b.path), "b").unwrap());
+        assert!(!commit_all(Path::new(&b.path), "nothing").unwrap());
+
+        let scratch = place.path().join("thread");
+        integrate(repo.path(), "wb/t", "wbs/t/a", &scratch).unwrap();
+        assert_eq!(
+            branch_head(repo.path(), "wb/t").unwrap(),
+            branch_head(repo.path(), "wbs/t/a").unwrap()
+        );
+        integrate(repo.path(), "wb/t", "wbs/t/b", &scratch).unwrap();
+        let files = git(repo.path(), &["ls-tree", "--name-only", "wb/t"]).unwrap();
+        assert!(files.contains("a.txt") && files.contains("b.txt"));
     }
 
     #[test]

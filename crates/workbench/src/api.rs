@@ -2,8 +2,8 @@
 //! `GET /threads/{id}/feed?after=n` streams a thread's events as server-sent events: everything after `n` from the
 //! store, then each new one live, so a client that reconnects misses nothing.
 
-use crate::daemon::{Daemon, StartThread};
-use crate::schema::{Event, Session, Thread};
+use crate::daemon::{Daemon, Shipped, StartThread};
+use crate::schema::{Artifact, Event, Session, Thread};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
@@ -25,6 +25,13 @@ pub fn router(daemon: Arc<Daemon>) -> Router {
         .route("/threads/{id}/feed", get(feed))
         .route("/threads/{id}/say", post(say))
         .route("/threads/{id}/stop", post(stop))
+        .route("/threads/{id}/ship", post(ship))
+        .route("/threads/{id}/artifacts", get(thread_artifacts))
+        .route(
+            "/sessions/{id}/artifacts",
+            get(session_artifacts).post(publish),
+        )
+        .route("/sessions/{id}/artifacts/{artifact}", get(read_artifact))
         .route("/gates/{id}", post(decide))
         .with_state(daemon)
 }
@@ -122,6 +129,9 @@ async fn feed(
 #[derive(Deserialize)]
 struct Say {
     text: String,
+    /// The role to talk to; the newest running session when absent.
+    #[serde(default)]
+    role: Option<String>,
 }
 
 async fn say(
@@ -129,7 +139,7 @@ async fn say(
     Path(id): Path<String>,
     Json(body): Json<Say>,
 ) -> Answer<serde_json::Value> {
-    daemon.say(&id, &body.text)?;
+    daemon.say(&id, body.role.as_deref(), &body.text)?;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
@@ -139,6 +149,75 @@ async fn stop(
 ) -> Answer<serde_json::Value> {
     daemon.stop(&id)?;
     Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct Ship {
+    /// Ready for review rather than a draft.
+    #[serde(default)]
+    ready: bool,
+}
+
+async fn ship(
+    State(daemon): State<Arc<Daemon>>,
+    Path(id): Path<String>,
+    Json(body): Json<Ship>,
+) -> Answer<Shipped> {
+    // Pushing and gh can take a while; keep them off the async workers.
+    let shipped = tokio::task::spawn_blocking(move || daemon.ship(&id, body.ready))
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    Ok(Json(shipped))
+}
+
+async fn thread_artifacts(
+    State(daemon): State<Arc<Daemon>>,
+    Path(id): Path<String>,
+) -> Answer<Vec<Artifact>> {
+    Ok(Json(daemon.store.artifacts_of(&id)?))
+}
+
+async fn session_artifacts(
+    State(daemon): State<Arc<Daemon>>,
+    Path(id): Path<String>,
+) -> Answer<Vec<Artifact>> {
+    Ok(Json(daemon.visible_artifacts(&id)?))
+}
+
+#[derive(Deserialize)]
+struct Publish {
+    kind: String,
+    title: String,
+    body: String,
+}
+
+async fn publish(
+    State(daemon): State<Arc<Daemon>>,
+    Path(id): Path<String>,
+    Json(body): Json<Publish>,
+) -> Answer<Artifact> {
+    Ok(Json(daemon.publish(
+        &id,
+        &body.kind,
+        &body.title,
+        &body.body,
+    )?))
+}
+
+async fn read_artifact(
+    State(daemon): State<Arc<Daemon>>,
+    Path((id, artifact)): Path<(String, String)>,
+) -> Answer<Artifact> {
+    let found = daemon
+        .visible_artifacts(&id)?
+        .into_iter()
+        .find(|a| a.id == artifact);
+    found.map(Json).ok_or_else(|| {
+        ApiError(
+            StatusCode::NOT_FOUND,
+            format!("no artifact {artifact} you can read"),
+        )
+    })
 }
 
 #[derive(Deserialize)]

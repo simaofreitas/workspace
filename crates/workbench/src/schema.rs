@@ -112,6 +112,12 @@ pub struct Thread {
     pub branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_sha: Option<String>,
+    /// What the base was named when the thread started, such as `origin/main`, `HEAD` or another thread's branch.
+    /// A branch other than the remote's default makes the thread's pull request part of a stack.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
+    #[serde(default)]
+    pub stages: Vec<StageState>,
     #[serde(default)]
     pub sessions: Vec<String>,
     /// Outside things this thread follows, such as `pr:Solea-AI/solea#1256`; the daemon files what changes on them.
@@ -121,6 +127,41 @@ pub struct Thread {
     pub seq: u64,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// Where one stage of a thread is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageState {
+    pub name: String,
+    pub status: StageStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageStatus {
+    Pending,
+    Running,
+    Waiting,
+    Done,
+    Failed,
+    Skipped,
+}
+
+/// Something a session produced for others to read: a plan, findings, a review, a draft comment. Agents publish and
+/// read them through the workbench's MCP tools, never through each other's transcripts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Artifact {
+    pub schema_version: u32,
+    pub id: String,
+    pub thread: String,
+    /// The session that published it, or the person's email.
+    pub produced_by: String,
+    pub stage: String,
+    pub role: String,
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+    pub created_at: DateTime<Utc>,
 }
 
 /// Which coding agent fills a session, and who pays for it.
@@ -195,6 +236,9 @@ pub struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<Worktree>,
     /// The agent's own session id, for resuming it.
+    /// Sessions whose artifacts this one may not read until a later stage: independent reviewers stay independent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blind_to: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -248,6 +292,12 @@ pub enum EventType {
     SessionEnded,
     #[serde(rename = "user.message")]
     UserMessage,
+    #[serde(rename = "stage.status")]
+    StageStatus,
+    #[serde(rename = "artifact.created")]
+    ArtifactCreated,
+    #[serde(rename = "thread.shipped")]
+    ThreadShipped,
     #[serde(rename = "integration.event")]
     IntegrationEvent,
 }

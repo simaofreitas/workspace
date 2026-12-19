@@ -1,7 +1,8 @@
-//! `wb`: start agent threads, follow them live, answer their permission requests, and talk to them.
+//! `wb`: start agent threads, follow them live, answer their questions, talk to them, and ship them as pull requests.
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use std::collections::HashMap;
 use std::io::{BufRead, IsTerminal, Write};
 use workbench::client::Daemon;
 use workbench::config::Config;
@@ -22,23 +23,28 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Start a thread: an agent works on the task in its own git worktree.
+    /// Start a thread: agents work on the task, each in its own git worktree.
     Start {
-        /// What the agent should do.
+        /// What the agents should do.
         task: String,
-        /// Work in this git repository (a new worktree is cut from its HEAD). Defaults to the current one.
+        /// A thread type from the config: task (one agent, the default), feature, or your own.
+        #[arg(long = "type", short = 't')]
+        kind: Option<String>,
+        /// Work in this git repository. Defaults to the current one.
         #[arg(long)]
         repo: Option<String>,
-        /// Don't use a repository: the agent works in a scratch folder.
+        /// Don't use a repository: the agents work in a scratch folder.
         #[arg(long, conflicts_with = "repo")]
         no_repo: bool,
-        /// Which agent from the config: claude, codex, agy, or one you added.
+        /// Use this agent wherever the thread type says `default`: claude, codex, agy, or one you added.
         #[arg(long, short)]
         agent: Option<String>,
-        /// Start from the commit your checkout is on, instead of the freshly fetched default branch.
+        /// Start from your checkout (its branch, if it's on one) instead of the freshly fetched default branch.
+        /// Shipping then stacks the pull request on that branch.
         #[arg(long, conflicts_with = "from")]
         here: bool,
-        /// Start from this branch, tag or commit instead of the freshly fetched default branch.
+        /// Start from this branch, tag or commit, such as another thread's `wb/thr_…`. Shipping a thread started on a
+        /// branch stacks its pull request on that branch's.
         #[arg(long)]
         from: Option<String>,
         /// Start it and return without following it.
@@ -47,25 +53,53 @@ enum Command {
     },
     /// List threads, most recent first.
     Threads,
+    /// Show a thread's stages, sessions and artifacts.
+    Thread { thread: String },
     /// Follow a thread live, from the start or after a seq.
     Watch {
         thread: String,
         #[arg(long, default_value_t = 0)]
         after: u64,
     },
-    /// Send the thread's agent a message.
-    Say { thread: String, text: String },
-    /// Stop the thread's agent.
+    /// Send a message to the thread's agent, or to one role's.
+    Say {
+        thread: String,
+        text: String,
+        /// The role to talk to, such as implementer. Defaults to the newest running agent.
+        #[arg(long)]
+        to: Option<String>,
+    },
+    /// Stop the thread: its running agents and the stages after them.
     Stop { thread: String },
-    /// Answer a permission request: allow, always, or deny.
+    /// Answer a question: allow, always or deny a permission request; approve or reject a stage.
     Gate { gate: String, choice: String },
+    /// Read a thread's artifacts, or one of them.
+    Artifacts { thread: String, id: Option<String> },
+    /// Open the thread's pull request: a draft, stacked with `gh stack` when the thread started on another branch.
+    Ship {
+        thread: String,
+        /// Ready for review rather than a draft.
+        #[arg(long)]
+        ready: bool,
+    },
     /// Run the daemon in the foreground. Other commands start it in the background when needed.
     Daemon,
+    /// The MCP server agents get as `workbench`. The daemon starts it; you don't need to.
+    #[command(hide = true)]
+    Mcp {
+        #[arg(long)]
+        url: String,
+        #[arg(long)]
+        session: String,
+    },
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Command::Mcp { url, session } = &cli.command {
+        return workbench::mcp::serve(url, session).await;
+    }
     let config = Config::load()?;
     if let Command::Daemon = cli.command {
         tracing_subscriber::fmt()
@@ -81,6 +115,7 @@ async fn main() -> Result<()> {
     match cli.command {
         Command::Start {
             task,
+            kind,
             repo,
             no_repo,
             agent,
@@ -104,9 +139,19 @@ async fn main() -> Result<()> {
                     repo,
                     agent,
                     base,
+                    kind,
                 })
                 .await?;
-            println!("{}  {}", thread.id, thread.title);
+            println!("{}  {}  ({})", thread.id, thread.title, thread.kind);
+            if let Some(from) = &thread.base_ref {
+                println!(
+                    "{}",
+                    dim(&format!(
+                        "  branch {} from {from}",
+                        thread.branch.as_deref().unwrap_or("")
+                    ))
+                );
+            }
             if !detach {
                 follow(&daemon, &thread.id, 0, true).await?;
             }
@@ -114,100 +159,197 @@ async fn main() -> Result<()> {
         Command::Threads => {
             for t in daemon.threads().await? {
                 println!(
-                    "{}  {:<8}  {:>4}  {}",
+                    "{}  {:<8}  {:<8}  {:>4}  {}",
                     t.id,
-                    status(&t.status),
+                    label(&t.status),
+                    t.kind,
                     t.seq,
                     t.title
                 );
             }
         }
+        Command::Thread { thread } => show(&daemon, &thread).await?,
         Command::Watch { thread, after } => follow(&daemon, &thread, after, false).await?,
-        Command::Say { thread, text } => {
+        Command::Say { thread, text, to } => {
             let seq = daemon.thread(&thread).await?.thread.seq;
-            daemon.say(&thread, &text).await?;
+            daemon.say(&thread, to.as_deref(), &text).await?;
             follow(&daemon, &thread, seq, true).await?;
         }
         Command::Stop { thread } => daemon.stop(&thread).await?,
         Command::Gate { gate, choice } => daemon.decide(&gate, &choice).await?,
-        Command::Daemon => unreachable!(),
+        Command::Artifacts { thread, id } => {
+            for a in daemon.artifacts(&thread).await? {
+                match &id {
+                    Some(id) if *id == a.id => {
+                        println!("# {}\n{} from {}\n\n{}", a.title, a.kind, a.role, a.body)
+                    }
+                    Some(_) => {}
+                    None => println!("{}  {:<14}  {:<12}  {}", a.id, a.kind, a.role, a.title),
+                }
+            }
+        }
+        Command::Ship { thread, ready } => {
+            let shipped = daemon.ship(&thread, ready).await?;
+            match shipped.stacked_on {
+                Some(below) => println!("{}  (stacked on {below})", shipped.url),
+                None => println!("{}", shipped.url),
+            }
+        }
+        Command::Daemon | Command::Mcp { .. } => unreachable!(),
     }
     Ok(())
 }
 
-/// Print a thread's events as they come. With `until_turn_ends`, return once the agent finishes its turn.
+async fn show(daemon: &Daemon, id: &str) -> Result<()> {
+    let view = daemon.thread(id).await?;
+    let t = &view.thread;
+    println!("{}  {}  ({}, {})", t.id, t.title, t.kind, label(&t.status));
+    if let (Some(branch), Some(from)) = (&t.branch, &t.base_ref) {
+        println!("  branch {branch} from {from}");
+    }
+    for url in &t.watches {
+        println!("  pull request {url}");
+    }
+    println!("\n  stages");
+    for stage in &t.stages {
+        println!("    {:<10} {}", stage.name, label(&stage.status));
+    }
+    println!("\n  sessions");
+    for s in &view.sessions {
+        let place = s.worktree.as_ref().map(|w| w.path.as_str()).unwrap_or("");
+        println!(
+            "    {:<12} {:<12} {:<9} {}",
+            s.role,
+            s.agent.kind.label(),
+            label(&s.status),
+            place
+        );
+    }
+    let artifacts = daemon.artifacts(id).await?;
+    if !artifacts.is_empty() {
+        println!("\n  artifacts");
+        for a in artifacts {
+            println!("    {}  {:<14} {:<12} {}", a.id, a.kind, a.role, a.title);
+        }
+    }
+    Ok(())
+}
+
+/// Print a thread's events as they come. With `until_turn_ends`, return once an agent finishes a turn and waits for
+/// you, or the thread ends. Questions are asked inline when there's a terminal to answer in.
 async fn follow(daemon: &Daemon, thread: &str, after: u64, until_turn_ends: bool) -> Result<()> {
     let interactive = std::io::stdin().is_terminal();
-    let mut gates = Vec::new();
+    let mut roles: HashMap<String, String> = HashMap::new();
+    if after > 0 {
+        for s in daemon.thread(thread).await?.sessions {
+            roles.insert(s.id, s.role);
+        }
+    }
+    let mut speaker: Option<String> = None;
+    let mut asked: Option<(String, u64, bool)> = None;
     daemon
         .follow(thread, after, |event| {
+            if event.kind == EventType::SessionStarted
+                && let (Some(session), Some(role)) = (&event.session, event.data["role"].as_str())
+            {
+                roles.insert(session.clone(), role.to_string());
+            }
+            if let Some(session) = &event.session
+                && speaks(event.kind)
+                && speaker.as_ref() != Some(session)
+            {
+                let role = roles
+                    .get(session)
+                    .cloned()
+                    .unwrap_or_else(|| "agent".into());
+                println!("\n{}", bold(&format!("── {role}")));
+                speaker = Some(session.clone());
+            }
             print_event(&event);
             if event.kind == EventType::GateOpened
                 && let Some(gate) = event.data["gate"].as_str()
             {
                 if interactive {
-                    gates.push((gate.to_string(), event.seq));
+                    asked = Some((gate.to_string(), event.seq, event.data["stage"].is_string()));
                     return Ok(false);
                 }
-                println!("  answer with: wb gate {gate} allow|always|deny");
+                println!("  answer with: wb gate {gate} allow|always|deny|approve|reject");
             }
             let state = event.data["status"].as_str().unwrap_or("");
-            let finished = matches!(event.kind, EventType::ThreadStatus)
+            let finished = event.kind == EventType::ThreadStatus
                 && matches!(state, "done" | "failed" | "stopped");
             let turn_over =
                 until_turn_ends && event.kind == EventType::ThreadStatus && is_turn_over(&event);
             Ok(!(finished || turn_over))
         })
         .await?;
-    // The feed stops at a permission request so it can be answered here; then it carries on.
-    if let Some((gate, seq)) = gates.pop()
-        && interactive
-    {
-        let choice = ask("Allow? [y]es / [a]lways / [n]o: ")?;
-        let choice = match choice.as_str() {
-            "y" | "yes" => "allow",
-            "a" | "always" => "always",
+    if let Some((gate, seq, stage)) = asked {
+        let answer = if stage {
+            ask("Approve? [y]es / [n]o: ")?
+        } else {
+            ask("Allow? [y]es / [a]lways / [n]o: ")?
+        };
+        let choice = match (answer.as_str(), stage) {
+            ("y" | "yes", true) => "approve",
+            (_, true) => "reject",
+            ("y" | "yes", false) => "allow",
+            ("a" | "always", false) => "always",
             _ => "deny",
         };
         daemon.decide(&gate, choice).await?;
         return Box::pin(follow(daemon, thread, seq, until_turn_ends)).await;
     }
     let view = daemon.thread(thread).await?;
-    if status(&view.thread.status) == "waiting" {
+    if label(&view.thread.status) == "waiting" {
         println!("\n  your turn: wb say {thread} \"...\"   ·   done: wb stop {thread}");
     }
     Ok(())
 }
 
-/// Whether this status event says the agent finished its turn and waits for the person, not for a permission answer.
+/// Events that come from one agent and get its role as a header.
+fn speaks(kind: EventType) -> bool {
+    matches!(
+        kind,
+        EventType::SessionMessage
+            | EventType::SessionThought
+            | EventType::SessionTool
+            | EventType::SessionPlan
+            | EventType::ArtifactCreated
+    )
+}
+
+/// Whether this status event says an agent finished its turn and waits for the person, not for an answer.
 fn is_turn_over(event: &Event) -> bool {
     event.data["status"] == "waiting" && event.data["session_status"] == "idle"
 }
 
 fn print_event(event: &Event) {
-    let dim = |s: &str| format!("\x1b[2m{s}\x1b[0m");
     match event.kind {
         EventType::SessionMessage => print!("{}", event.data["text"].as_str().unwrap_or("")),
         EventType::SessionThought => print!("{}", dim(event.data["text"].as_str().unwrap_or(""))),
         EventType::SessionTool => {
-            let status = event.data["status"].as_str().unwrap_or("");
             if !event.summary.is_empty() {
-                println!("\n{}", dim(&format!("  ⏺ {} {}", event.summary, status)));
+                println!(
+                    "\n{}",
+                    dim(&format!(
+                        "  ⏺ {} {}",
+                        event.summary,
+                        event.data["status"].as_str().unwrap_or("")
+                    ))
+                );
             }
         }
         EventType::SessionPlan => {
             println!("\n{}", dim("  plan:"));
             for entry in event.data["entries"].as_array().into_iter().flatten() {
-                println!(
-                    "{}",
-                    dim(&format!(
-                        "    [{}] {}",
-                        entry["status"].as_str().unwrap_or(""),
-                        entry["content"].as_str().unwrap_or("")
-                    ))
+                let (status, content) = (
+                    entry["status"].as_str().unwrap_or(""),
+                    entry["content"].as_str().unwrap_or(""),
                 );
+                println!("{}", dim(&format!("    [{status}] {content}")));
             }
         }
+        EventType::ArtifactCreated => println!("\n\x1b[35m  ◆ published {}\x1b[0m", event.summary),
         EventType::GateOpened => println!("\n\x1b[33m  ? {}\x1b[0m", event.summary),
         EventType::GateDecided => println!("{}", dim(&format!("  → {}", event.summary))),
         EventType::UserMessage => println!(
@@ -217,10 +359,30 @@ fn print_event(event: &Event) {
         EventType::SessionStarted | EventType::SessionEnded => {
             println!("{}", dim(&format!("  {}", event.summary)))
         }
+        EventType::StageStatus => {
+            let status = event.data["status"].as_str().unwrap_or("");
+            if status == "running" {
+                println!(
+                    "\n{}",
+                    bold(&format!(
+                        "▸ stage {}",
+                        event.data["stage"].as_str().unwrap_or("")
+                    ))
+                );
+            } else if status != "done" {
+                println!("{}", dim(&format!("  stage {}", event.summary)));
+            }
+        }
+        EventType::ThreadShipped => println!("\n\x1b[32m  ⇡ {}\x1b[0m", event.summary),
         EventType::ThreadStatus => {
             let status = event.data["status"].as_str().unwrap_or("");
             if matches!(status, "done" | "failed" | "stopped") {
-                println!("\n{}", dim(&format!("  thread {status}")));
+                let detail = if event.summary.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", event.summary)
+                };
+                println!("\n{}", dim(&format!("  thread {status}{detail}")));
             }
         }
         EventType::ThreadCreated | EventType::IntegrationEvent => {}
@@ -228,8 +390,16 @@ fn print_event(event: &Event) {
     let _ = std::io::stdout().flush();
 }
 
-fn status(status: &impl serde::Serialize) -> String {
-    serde_json::to_value(status)
+fn dim(s: &str) -> String {
+    format!("\x1b[2m{s}\x1b[0m")
+}
+
+fn bold(s: &str) -> String {
+    format!("\x1b[1m{s}\x1b[0m")
+}
+
+fn label(value: &impl serde::Serialize) -> String {
+    serde_json::to_value(value)
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))
         .unwrap_or_default()

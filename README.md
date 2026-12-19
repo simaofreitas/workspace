@@ -1,12 +1,12 @@
 # workspace
 
-A local agent workbench. `wb` runs coding agents (Claude Code, Codex, agy) in **threads**: each thread's agent works in its own git worktree, on your machine, with your own sign-in. Everything it does is recorded as numbered events in one SQLite file, so you can close the terminal and pick the thread up again with `wb watch`.
+A local agent workbench. `wb` runs coding agents (Claude Code, Codex, agy) in **threads**: one piece of work, moving through stages, with one or more agents on it. Each agent works in its own git worktree, on your machine, with your own sign-in. Agents hand work to each other as **artifacts** (a plan, findings, a review) through a small MCP server the workbench gives each of them. Everything is recorded as numbered events in one SQLite file, so you can close the terminal and pick a thread up again with `wb watch`. When it's done, `wb ship` opens the pull request, as part of a stack when the thread was built on another.
 
-This is milestone 1 of the [build plan](https://claude.ai/artifact/MKmDACb1HbGXXSRwLVprSg): one agent per thread, from the CLI.
+This is milestone 2 of the [build plan](https://claude.ai/artifact/MKmDACb1HbGXXSRwLVprSg): several agents per thread, artifacts, gates, and stacked pull requests.
 
 ## Install
 
-Needs Rust 1.90 or later, git, and Node.js (the Claude Code and Codex adapters run through `npx`).
+Needs Rust 1.90 or later, git, and Node.js (the Claude Code and Codex adapters run through `npx`). To ship pull requests, the GitHub CLI signed in (`gh auth login`), and for stacks its extension: `gh extension install github/gh-stack`.
 
 ```sh
 git clone git@github.com:simaofreitas/workspace.git
@@ -25,24 +25,49 @@ cd ~/code/solea                      # any git repository
 wb start "Fix the sort order on the route problems list"
 ```
 
-`wb` fetches the repository's default branch (usually `origin/main`), cuts a worktree from it on a branch named `wb/<thread>/agent`, starts Claude Code there, and prints its work as it goes. Your own checkout is never touched. To build on what you have locally instead, use `--here` (your checkout's commit) or `--from <branch, tag or sha>`. When it asks permission (to edit a file, run a command), answer inline: `y`, `a` for always, or `n`. When its turn ends:
+`wb` fetches the repository's default branch (usually `origin/main`), makes the thread's branch `wb/<thread>` from it, cuts a worktree for the agent, starts Claude Code there, and prints its work as it goes. Your own checkout is never touched. When it asks permission (to edit a file, run a command), answer inline: `y`, `a` for always, or `n`. When its turn ends, talk to it or finish:
 
 ```sh
 wb say thr_k3m9pq2x7c1a "Also add a test for the empty list"
-wb stop thr_k3m9pq2x7c1a
+wb stop thr_k3m9pq2x7c1a             # done: its work is committed to wb/thr_k3m9pq2x7c1a
+wb ship thr_k3m9pq2x7c1a             # push it and open a draft pull request
 ```
+
+### Several agents on one thread
+
+```sh
+wb start -t feature "Let office staff bulk-reschedule a technician's visits"
+```
+
+The built-in `feature` type runs four stages: a **planner** publishes a plan, an **implementer** builds it with tests, a **reviewer** on Codex reviews the branch against the plan, and then you **approve**. Each stage's agents start from the thread branch as the stage before left it, and what they commit is merged back. Use `-a codex` to put a different agent in the `default` roles, and define your own types in the config.
+
+### Stacks
+
+Start a thread from another thread's branch, or from your own branch, and its pull request stacks on that one's:
+
+```sh
+wb start "Add the bulk reschedule API"                               # thr_a, from origin/main
+wb start --from wb/thr_a "Use the bulk reschedule API in the web app"   # thr_b, on top of thr_a
+wb ship thr_a                        # draft PR against main
+wb ship thr_b                        # stacked on thr_a's PR, with gh stack link
+```
+
+`--here` starts from your checkout instead, and ships stacked on your current branch.
 
 | Command | What it does |
 | --- | --- |
-| `wb start "<task>"` | Start a thread in the current repository, from its freshly fetched default branch. `--here` starts from your checkout's commit, `--from <ref>` from any branch, tag or sha. `-a codex` or `-a agy` picks another agent, `--repo <path>` another repository, `--no-repo` a scratch folder, `-d` returns without following |
-| `wb threads` | List threads, newest first, with their status and event count |
+| `wb start "<task>"` | Start a thread in the current repository, from its freshly fetched default branch. `-t <type>` picks a thread type (`task` by default, `feature`, or your own); `-a <agent>` the agent for `default` roles; `--here` or `--from <ref>` another base; `--repo <path>` another repository; `--no-repo` a scratch folder; `-d` returns without following |
+| `wb threads` | List threads, newest first |
+| `wb thread <thread>` | Show its stages, sessions, worktrees, artifacts and pull request |
 | `wb watch <thread>` | Follow a thread live from the beginning, or `--after <seq>` |
-| `wb say <thread> "<text>"` | Send the agent a message and follow its next turn |
-| `wb gate <gate> allow\|always\|deny` | Answer a permission request from another terminal |
-| `wb stop <thread>` | Stop the thread's agent |
+| `wb say <thread> "<text>"` | Message the running agent, or `--to <role>` one of several |
+| `wb gate <gate> <answer>` | Answer from another terminal: `allow`, `always` or `deny` a permission; `approve` or `reject` a stage |
+| `wb artifacts <thread> [id]` | List a thread's artifacts, or read one |
+| `wb ship <thread>` | Commit what's left, push the thread branch and open a draft pull request, stacked if the thread started on another branch; `--ready` for ready for review |
+| `wb stop <thread>` | Stop the thread's agents and the stages after them |
 | `wb daemon` | Run the daemon in the foreground (other commands start it in the background when needed) |
 
-The worktree is yours to inspect, run, commit from or open in Zed: it's under `~/.workbench/worktrees/<thread>/agent`.
+Worktrees live under `~/.workbench/worktrees/<thread>/<stage>-<role>`: inspect them, run them, or open them in Zed.
 
 ## Configure
 
@@ -56,26 +81,45 @@ agents:
   codex: npx -y @zed-industries/codex-acp
   agy: agy acp
   fake: wb-fake-agent        # try wb without signing in to anything
+threads:
+  review:                    # wb start -t review "Review the bulk reschedule branch"
+    stages:
+      - name: review
+        parallel: true       # at the same time
+        blind: true          # neither sees the other's findings
+        roles:
+          first: { agent: claude, publishes: findings, prompt: Review this branch for bugs. Don't change files. }
+          second: { agent: codex, publishes: findings, prompt: Review this branch for bugs. Don't change files. }
+      - name: merge
+        roles:
+          checker: { agent: claude, publishes: review, prompt: Merge the findings into one review, dropping duplicates and false positives. }
+      - name: approve
+        gate: true
 ```
+
+A role is an agent name (`implementer: claude`) or a map: `agent`, `prompt` (its instructions, put before the task), `publishes` (the artifact kind it's asked to publish), and `auto_allow` (answer its permission requests with "allow once" without asking, for roles you trust alone in their worktree). A stage can be `parallel`, `blind`, `interactive` (the agents stay open for `wb say` until stopped, like `task`), or a `gate`. `default` as an agent means the thread's agent: `default_agent`, or `-a`. Your types are added to the built-in `task` and `feature`, or replace them by name.
 
 Any agent that speaks the [Agent Client Protocol](https://agentclientprotocol.com) can be added by its command.
 
 ## How it works
 
 - **Daemon.** `wb` talks to a daemon on `127.0.0.1:7317`, which it starts in the background on first use (logs in `~/.workbench/daemon.log`). The daemon owns the agent processes, so they keep running when you close the terminal, but not when the daemon stops: threads left running are marked stopped when it starts again.
-- **Agents over ACP.** Each session starts its agent with the [`agent-client-protocol`](https://crates.io/crates/agent-client-protocol) crate, in the session's worktree. Streamed text, tool calls and plans become events; permission requests become gates a person answers.
+- **Agents over ACP.** Each session starts its agent with the [`agent-client-protocol`](https://crates.io/crates/agent-client-protocol) crate, in its worktree, with `ANTHROPIC_API_KEY` removed so Claude Code uses your plan. Streamed text, tool calls and plans become events; permission requests become questions you answer.
+- **Stages and branches.** A thread has a branch, `wb/<thread>`. Each stage's agents get worktrees cut from it on their own branches; when the stage ends, what they left uncommitted is committed and their branches are merged into the thread branch, so the next stage starts from it. A conflict between parallel agents fails the stage.
+- **Artifacts over MCP.** Each agent gets an MCP server called `workbench` (`wb mcp`, started by the agent) with `publish_artifact`, `list_artifacts` and `read_artifact`. Blind roles can't read each other's until a later stage. The next stage's prompt lists what it can read.
 - **Events.** Each thread's events are numbered from 1 with no gaps. `GET /threads/{id}/feed?after=n` streams them as server-sent events, backlog first, so a client that reconnects misses nothing. The desktop app will use the same API.
-- **Local only.** Nothing leaves the machine except what the agents themselves send to their providers.
+- **Shipping.** `wb ship` pushes the thread branch and runs `gh pr create --draft`, or, when the thread started on a branch other than the default, `gh stack link --base <trunk> <below> <branch>`, which links the two pull requests as a stack.
+- **Local only.** Nothing leaves the machine except what the agents send to their providers and what `wb ship` pushes to GitHub.
 
-Code: `crates/workbench/src`: `schema.rs` (records), `store.rs` (SQLite), `daemon.rs` (state), `runner.rs` (one ACP session), `api.rs` (HTTP), `client.rs` and `bin/wb.rs` (CLI), `bin/fake_agent.rs`.
+Code: `crates/workbench/src`: `schema.rs` (records), `store.rs` (SQLite), `config.rs` (agents and thread types), `daemon.rs` (state, gates, artifacts, shipping), `engine.rs` (stages), `runner.rs` (one ACP session), `mcp.rs` (the agents' MCP server), `worktree.rs` (git), `api.rs` (HTTP), `client.rs` and `bin/wb.rs` (CLI), `bin/fake_agent.rs`.
 
 ## Develop
 
 ```sh
-cargo test                 # unit tests, plus a thread run end to end against wb-fake-agent
+cargo test                 # unit tests, plus threads run end to end against wb-fake-agent and a fake gh
 cargo clippy --all-targets
 ```
 
 ## Next
 
-Milestone 2: several agents per thread with roles from config, artifacts passed between them, and blind reviewers, ending with a real `solea-code-reviewer` benchmark replay. Then the GPUI app, the pipeline over MCP, GitHub through `gh`, and dev VMs as targets.
+Gate 1 on your machine: a `solea-code-reviewer` replay of one benchmark PR as a thread, with two blind reviewers and a checker. Then milestone 3, the GPUI app, followed by the pipeline over MCP, GitHub updates through `gh`, and dev VMs as targets.

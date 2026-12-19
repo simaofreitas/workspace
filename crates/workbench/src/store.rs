@@ -2,7 +2,7 @@
 //! grow without migrations while it settles. Events have the key (thread, seq) and are appended in one transaction
 //! with the thread's seq, so a thread's events never have gaps.
 
-use crate::schema::{Event, NewEvent, Session, Thread};
+use crate::schema::{Artifact, Event, NewEvent, Session, Thread};
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -42,6 +42,13 @@ impl Store {
                  record TEXT NOT NULL
              );
              CREATE INDEX IF NOT EXISTS sessions_by_thread ON sessions(thread);
+             CREATE TABLE IF NOT EXISTS artifacts (
+                 id TEXT PRIMARY KEY,
+                 thread TEXT NOT NULL REFERENCES threads(id),
+                 produced_by TEXT NOT NULL,
+                 record TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS artifacts_by_thread ON artifacts(thread);
              CREATE TABLE IF NOT EXISTS events (
                  thread TEXT NOT NULL REFERENCES threads(id),
                  seq INTEGER NOT NULL,
@@ -142,6 +149,29 @@ impl Store {
         rows.map(|json| Ok(serde_json::from_str(&json?)?)).collect()
     }
 
+    pub fn put_artifact(&self, artifact: &Artifact) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO artifacts (id, thread, produced_by, record) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                artifact.id,
+                artifact.thread,
+                artifact.produced_by,
+                serde_json::to_string(artifact)?
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// A thread's artifacts, oldest first.
+    pub fn artifacts_of(&self, thread: &str) -> Result<Vec<Artifact>> {
+        let db = self.db.lock().unwrap();
+        let mut stmt =
+            db.prepare("SELECT record FROM artifacts WHERE thread = ?1 ORDER BY rowid")?;
+        let rows = stmt.query_map([thread], |r| r.get::<_, String>(0))?;
+        rows.map(|json| Ok(serde_json::from_str(&json?)?)).collect()
+    }
+
     /// Append an event to a thread, giving it the next seq. The thread's seq moves in the same transaction.
     pub fn append(&self, thread: &str, event: NewEvent) -> Result<Event> {
         let mut db = self.db.lock().unwrap();
@@ -206,6 +236,8 @@ mod tests {
             repo: None,
             branch: None,
             base_sha: None,
+            base_ref: None,
+            stages: vec![],
             sessions: vec![],
             watches: vec![],
             seq: 0,
