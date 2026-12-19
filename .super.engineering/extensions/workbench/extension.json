@@ -1,0 +1,9 @@
+{
+  "id": "workbench",
+  "name": "Workbench",
+  "description": "What's waiting on you, running and new today, and the agents on it",
+  "icon": "inbox",
+  "opens": "sidebar",
+  "permissions": ["app.read", "app.ui", "app.write", "agents", "exec", "storage", "network"],
+  "commands": [{ "id": "refresh", "title": "Workbench: Refresh" }]
+}

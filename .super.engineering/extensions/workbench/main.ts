@@ -1,0 +1,396 @@
+import {
+  View, div, h_flex, v_flex, text, icon, badge, button, icon_button, input, list, markdown, spinner, notify, open, openUrl,
+  storage,
+} from "sc";
+import { decide, loadToday, type Group, type Item, type Loaded } from "./today";
+import { loadThreads, openThread, refine, resumeThread, startThread, sync, threadOf, type Project } from "./threads";
+
+const GROUPS: { key: Group; title: string }[] = [
+  { key: "waiting", title: "Waiting on you" },
+  { key: "running", title: "Running" },
+  { key: "new", title: "New" },
+];
+
+const KINDS: Record<string, { label: string; color: "info" | "accent" | "warning" | "error" }> = {
+  linear: { label: "Linear", color: "info" },
+  pull_request: { label: "Review", color: "accent" },
+  proposal: { label: "Proposal", color: "warning" },
+  signal: { label: "Signal", color: "error" },
+};
+
+// `list()` needs every row, group titles included, to be the same height.
+const ROW = 42;
+const WIDE = 600;
+
+type Ask = "approve" | "request_changes" | "refine";
+
+const ASKS: Record<Ask, { label: string; placeholder: string; busy: string; done: string; needsNote: boolean }> = {
+  approve: { label: "Approve", placeholder: "Add a note (optional)", busy: "Approving", done: "Approved", needsNote: false },
+  request_changes: { label: "Request changes", placeholder: "What should change?", busy: "Sending", done: "Changes requested", needsNote: true },
+  refine: { label: "Refine", placeholder: "What should the agent refine?", busy: "Sending", done: "Sent to the agent", needsNote: true },
+};
+const DECIDABLE = ["proposal", "pull_request"];
+
+type Outcome = { state: "busy" | "done" | "failed"; text: string };
+type Row = { header: string; count: number } | { item: Item };
+type Saved = { loaded: Loaded | null; selected: string | null };
+
+// Shared by every open copy, so two of them can't act on the same item at once.
+const views = new Set<Today>();
+const outcomes = new Map<string, Outcome>();
+
+export default class Today extends View {
+  loaded: Loaded | null = null;
+  rows: Row[] = [];
+  selected: string | null = null;
+  error = "";
+  projects: Project[] = [];
+  asking: Ask | null = null;
+  draft = "";
+
+  drawn = "";
+  inFlight: Promise<void> | null = null;
+  again = false;
+  asked = false;
+  quiet = 0;
+  saving = 0;
+
+  async init() {
+    views.add(this);
+    const [saved] = await Promise.all([
+      storage.get("today").catch(() => null) as Promise<Saved | null>,
+      loadThreads().then(() => this.readProjects()),
+    ]);
+    if (saved?.loaded) this.show(saved.loaded);
+    this.selected = saved?.selected ?? null;
+
+    this.on("issues", () => this.schedule());
+    this.on("agents", () => this.schedule());
+    this.on("worktrees", () => { this.readProjects(); });
+    // The core's own changes raise no app event, so the tick that updates ages also reads again.
+    this.setInterval(() => { this.notify(); this.refresh(); }, 60_000);
+
+    const first = this.refresh();
+    if (!this.loaded) await first;
+  }
+
+  close() {
+    views.delete(this);
+    if (this.saving) this.save();
+  }
+
+  async readProjects() {
+    try {
+      const { projects, dropped } = await sync((c, a) => this.run(c, a));
+      for (const id of dropped) outcomes.delete(id);
+      if (!dropped.length && JSON.stringify(projects) === JSON.stringify(this.projects)) return;
+      this.projects = projects;
+      this.notify();
+    } catch (e) {
+      console.log(`workbench: ${e}`);
+    }
+  }
+
+  schedule() {
+    if (this.quiet) this.clearTimeout(this.quiet);
+    this.quiet = this.setTimeout(() => { this.quiet = 0; this.refresh(); }, 250);
+  }
+
+  /** A refresh the user asked for shows the spinner; background ones stay quiet. */
+  ask(): Promise<void> {
+    this.asked = true;
+    this.notify();
+    return this.refresh().finally(() => { this.asked = false; this.notify(); });
+  }
+
+  /** One read at a time; a request during a read runs once more after it. */
+  refresh(): Promise<void> {
+    if (this.inFlight) {
+      this.again = true;
+      return this.inFlight;
+    }
+    this.inFlight = this.read().finally(() => { this.inFlight = null; this.notify(); });
+    return this.inFlight;
+  }
+
+  async read() {
+    do {
+      this.again = false;
+      try {
+        this.show(await loadToday((url) => this.fetch(url)));
+        this.error = "";
+      } catch (e) {
+        this.error = e instanceof Error ? e.message : String(e);
+        console.log(`workbench: ${this.error}`);
+      }
+    } while (this.again);
+  }
+
+  show(loaded: Loaded) {
+    const drawn = JSON.stringify(loaded);
+    if (drawn === this.drawn) return;
+    this.drawn = drawn;
+    this.loaded = loaded;
+    this.rows = GROUPS.flatMap(({ key, title }): Row[] => {
+      const items = loaded.today.items.filter((item) => item.group === key);
+      return items.length ? [{ header: title, count: items.length }, ...items.map((item) => ({ item }))] : [];
+    });
+    this.saveSoon();
+  }
+
+  select(index: number) {
+    const from = this.selectedIndex();
+    // Arrow keys stop on group titles too: carry on the way they were going, or turn back at the top.
+    const step = index < from ? -1 : 1;
+    const row = [this.rows[index], this.rows[index + step], this.rows[index - step]].find((r) => r && "item" in r);
+    if (!row || "header" in row) return;
+    if (row.item.id !== this.selected) this.stopAsking();
+    this.selected = row.item.id;
+    this.saveSoon();
+  }
+
+  stopAsking() {
+    this.asking = null;
+    this.draft = "";
+  }
+
+  /** One action at a time per item. Resolves to whether it worked; `fn` may return a warning to show instead of `done`. */
+  async act(item: Item, busy: string, done: string, fn: () => Promise<string | void>): Promise<boolean> {
+    if (outcomes.get(item.id)?.state === "busy") return false;
+    const say = (state: Outcome["state"], text: string) => {
+      outcomes.set(item.id, { state, text });
+      for (const view of views) view.notify();
+    };
+    say("busy", busy);
+    try {
+      const warning = await fn();
+      say(warning ? "failed" : "done", warning || done);
+      return true;
+    } catch (e) {
+      const why = e instanceof Error ? e.message : String(e);
+      console.log(`workbench: ${item.id}: ${why}`);
+      say("failed", why);
+      return false;
+    }
+  }
+
+  start(item: Item, project: Project) {
+    const sample = !!this.loaded?.sample;
+    return this.act(item, `Starting in ${project.name}`, `Started in ${project.name}`, () =>
+      startThread((c, a) => this.run(c, a), item, sample, project));
+  }
+
+  resume(item: Item) {
+    const sample = !!this.loaded?.sample;
+    return this.act(item, "Sending the brief", "Started", () => resumeThread((c, a) => this.run(c, a), item, sample));
+  }
+
+  async openThread(item: Item) {
+    try {
+      await openThread((c, a) => this.run(c, a), item);
+    } catch (e) {
+      outcomes.set(item.id, { state: "failed", text: e instanceof Error ? e.message : String(e) });
+      this.notify();
+    }
+  }
+
+  async submit(item: Item) {
+    const ask = this.asking;
+    const note = this.draft.trim();
+    if (!ask || (ASKS[ask].needsNote && !note)) return;
+    const sample = !!this.loaded?.sample;
+    const worked = await this.act(item, ASKS[ask].busy, ASKS[ask].done, async () => {
+      if (ask === "refine") return refine((c, a) => this.run(c, a), item, sample, note);
+      if (sample) throw new Error("Not sent: this is sample data");
+      return decide((url, options) => this.fetch(url, options), item, ask, note);
+    });
+    // A failed note stays in the box, to send again.
+    if (worked && this.selected === item.id) this.stopAsking();
+    this.notify();
+  }
+
+  selectedIndex() {
+    return this.rows.findIndex((row) => "item" in row && row.item.id === this.selected);
+  }
+
+  saveSoon() {
+    if (this.saving) this.clearTimeout(this.saving);
+    this.saving = this.setTimeout(() => this.save(), 400);
+  }
+
+  save() {
+    this.saving = 0;
+    const saved: Saved = { loaded: this.loaded, selected: this.selected };
+    storage.set("today", saved).catch((e) => console.log(`workbench: ${e}`));
+  }
+
+  render() {
+    const row = this.rows[this.selectedIndex()];
+    const item = row && "item" in row ? row.item : null;
+    const wide = this.context.placement !== "sidebar" && this.context.width >= WIDE;
+    return v_flex().size_full().children([
+      this.header(),
+      this.rows.length === 0
+        ? this.empty()
+        : (wide ? div().flex_row() : v_flex()).flex_1().min_h(0).w_full().children([
+            div().flex_1().min_w(0).min_h(0).child(this.list()),
+            item && this.detail(item, wide),
+          ]),
+      this.note(),
+    ]);
+  }
+
+  header() {
+    return h_flex().flex_shrink_0().px(12).py(6).gap(6).children([
+      text("Today").text_size(12.5).font_semibold(),
+      div().flex_1(),
+      this.asked && spinner(),
+      icon_button("refresh").id("refresh").variant("ghost").tooltip("Refresh").on_click(() => { this.ask(); }),
+    ]);
+  }
+
+  list() {
+    return list("today")
+      .size_full()
+      .selected(this.selectedIndex())
+      .on_select(({ index }) => this.select(index))
+      .on_activate(({ index }) => {
+        const row = this.rows[index];
+        if (row && "item" in row && row.item.url) openUrl(row.item.url);
+      })
+      .children(this.rows.map((row) => ("item" in row ? this.row(row.item) : this.title(row.header, row.count))));
+  }
+
+  title(title: string, count: number) {
+    return h_flex().id(`group:${title}`).h(ROW).w_full().items_end().px(12).pb(6).gap(6).children([
+      text(title).text_size(11).font_medium().text_color("muted"),
+      text(count).text_size(11).text_color("faint").tabular(),
+    ]);
+  }
+
+  row(item: Item) {
+    return v_flex().id(item.id).h(ROW).w_full().justify_center().gap(2).px(12).children([
+      h_flex().gap(8).min_w(0).children([
+        text(item.title).flex_1().min_w(0).truncate().text_size(12.5),
+        text(ageOf(item.updated_at)).flex_shrink_0().text_size(11).text_color("faint").tabular(),
+      ]),
+      this.origin(item),
+    ]);
+  }
+
+  origin(item: Item) {
+    const kind = KINDS[item.kind] ?? { label: item.kind, color: "info" as const };
+    return h_flex().gap(6).min_w(0).children([
+      badge(kind.label).color(kind.color).flex_shrink_0(),
+      text(item.source).min_w(0).truncate().text_size(11).text_color("muted"),
+    ]);
+  }
+
+  detail(item: Item, wide: boolean) {
+    const { url } = item;
+    return v_flex()
+      .when(wide, (el) => el.w("55%").h_full().border_l(1))
+      .when(!wide, (el) => el.w_full().h("55%").border_t(1))
+      .flex_shrink_0().min_h(0).border_color("separator").children([
+        h_flex().flex_shrink_0().items_start().gap(4).pl(12).pr(8).pt(8).pb(6).children([
+          v_flex().flex_1().min_w(0).gap(4).children([
+            text(item.title).text_size(13).font_semibold().line_clamp(3),
+            this.origin(item),
+          ]),
+          url && icon_button("external-link").id("open").variant("ghost").tooltip("Open in browser").on_click(() => openUrl(url)),
+          icon_button("close").id("close").variant("ghost").tooltip("Close")
+            .on_click(() => { this.selected = null; this.stopAsking(); this.saveSoon(); }),
+        ]),
+        this.actions(item),
+        // Keyed by item, so each one opens scrolled to its top.
+        div().id(`detail:${item.id}`).flex_1().min_h(0).overflow_y_scroll().px(12).pb(12).child(markdown(item.detail)),
+      ]);
+  }
+
+  actions(item: Item) {
+    const thread = threadOf(item);
+    const outcome = outcomes.get(item.id);
+    const busy = outcome?.state === "busy";
+    const ask = (key: Ask) =>
+      button(ASKS[key].label).id(`ask:${key}`).disabled(busy).on_click(() => { this.asking = key; this.draft = ""; });
+    return v_flex().flex_shrink_0().gap(6).px(12).pb(8).children([
+      this.asking ? this.composer(item, this.asking, busy) : h_flex().flex_wrap().gap(6).children([
+        ...(DECIDABLE.includes(item.kind)
+          ? [
+              ask("approve").variant("primary"),
+              ask("request_changes"),
+              ask("refine").disabled(busy || !thread?.agent)
+                .tooltip(thread?.agent ? "Send the agent a note" : "Start a thread first: Refine messages its agent"),
+            ]
+          : []),
+        thread && !thread.agent && button("Send the brief").id("resume").icon("send").disabled(busy)
+          .tooltip("The worktree is ready, but its agent hasn't had the brief").on_click(() => { this.resume(item); }),
+        thread
+          ? button("Open thread").id("thread").icon("arrow-up-right").on_click(() => { this.openThread(item); })
+          : button("Start thread").id("start").icon("play").disabled(busy || this.projects.length === 0)
+              .tooltip("Plan this with an agent in a new worktree")
+              .menu([
+                { header: "New worktree in" },
+                ...this.projects.map((project) => ({ label: project.name, on_click: () => { this.start(item, project); } })),
+              ]),
+      ]),
+      outcome && h_flex().gap(6).min_w(0).children([
+        busy && spinner(),
+        text(outcome.text).min_w(0).line_clamp(3).text_size(11).tooltip(outcome.text)
+          .text_color(outcome.state === "failed" ? "warning" : "muted"),
+      ]),
+    ]);
+  }
+
+  composer(item: Item, ask: Ask, busy: boolean) {
+    const { label, placeholder, needsNote } = ASKS[ask];
+    return v_flex().gap(6).children([
+      input(`note:${item.id}:${ask}`).lines(4).value(this.draft).placeholder(placeholder)
+        .on_change(({ value }) => { this.draft = value; })
+        .on_submit(({ value }) => { this.draft = value; return this.submit(item); }),
+      h_flex().gap(6).justify_end().children([
+        button("Cancel").id("cancel").variant("ghost").disabled(busy).on_click(() => this.stopAsking()),
+        button(label).id("submit").variant("primary").disabled(busy || (needsNote && !this.draft.trim()))
+          .on_click(() => this.submit(item)),
+      ]),
+    ]);
+  }
+
+  empty() {
+    return v_flex().flex_1().items_center().justify_center().gap(8).p(20).children([
+      icon(this.error ? "circle-alert" : "circle-check").w(16).h(16).text_color("faint"),
+      text(this.error ? "Can't read Today from the workbench core" : "Nothing for you today")
+        .text_size(12).text_color("muted").text_center(),
+    ]);
+  }
+
+  note() {
+    const said = this.error
+      ? this.rows.length > 0 ? "Couldn't refresh. Showing the last update." : "Is the workbench daemon running?"
+      : this.loaded?.sample ? "Sample data: the core has no Today yet" : "";
+    if (!said) return null;
+    return text(said).flex_shrink_0().px(12).py(6).border_t(1).border_color("separator")
+      .text_size(11).text_color(this.error ? "warning" : "faint").truncate().tooltip(this.error || said);
+  }
+}
+
+/** The sidebar's compact age: "6m", "2h", "3d", "2w". */
+function ageOf(at: string): string {
+  const minutes = Math.max(1, Math.floor((Date.now() - Date.parse(at)) / 60_000));
+  if (!Number.isFinite(minutes)) return "";
+  if (minutes < 60) return `${minutes}m`;
+  if (minutes < 1440) return `${Math.floor(minutes / 60)}h`;
+  if (minutes < 10_080) return `${Math.floor(minutes / 1440)}d`;
+  return `${Math.floor(minutes / 10_080)}w`;
+}
+
+export async function onCommand(id: string) {
+  if (id !== "refresh") return;
+  if (views.size === 0) {
+    await open("sidebar");
+    return;
+  }
+  await Promise.all([...views].map((view) => view.ask()));
+  const failed = [...views].find((view) => view.error);
+  if (failed) await notify("Workbench couldn't refresh", failed.error);
+}
