@@ -16,6 +16,7 @@ pub enum ToUi {
     Event(Event),
     Status(Result<String, String>),
     Notice(String),
+    Pipeline(workbench::pipeline::Status),
 }
 
 pub struct Detail {
@@ -38,6 +39,8 @@ pub enum ToNet {
     },
     Stop(String),
     Ship(String),
+    /// Sign in to the product pipeline in the browser.
+    PipelineSignIn,
 }
 
 pub fn start(config: Config) -> (net::UnboundedSender<ToNet>, ui::UnboundedReceiver<ToUi>) {
@@ -62,6 +65,9 @@ async fn run(
         Err(error) => Err(format!("{error:#}")),
     };
     let _ = to_ui.unbounded_send(ToUi::Status(status));
+    if let Ok(pipeline) = daemon.pipeline().await {
+        let _ = to_ui.unbounded_send(ToUi::Pipeline(pipeline));
+    }
 
     let poller = {
         let (daemon, to_ui) = (daemon.clone(), to_ui.clone());
@@ -91,6 +97,10 @@ async fn run(
             ToNet::Ship(thread) => daemon.ship(&thread, false).await.map(|shipped| {
                 let _ = to_ui.unbounded_send(ToUi::Notice(format!("Opened {}", shipped.url)));
             }),
+            ToNet::PipelineSignIn => {
+                tokio::spawn(sign_in(config.clone(), daemon.clone(), to_ui.clone()));
+                Ok(())
+            }
         };
         if let Err(error) = result {
             let _ = to_ui.unbounded_send(ToUi::Notice(format!("{error:#}")));
@@ -145,6 +155,33 @@ async fn follow(daemon: std::sync::Arc<Daemon>, thread: String, to_ui: ui::Unbou
         refresh(&daemon).await;
     }
     watcher.abort();
+}
+
+/// Run the pipeline's sign-in in the browser, then tell the app it worked. It runs on its own task, so the app keeps
+/// working while the person is in the browser.
+async fn sign_in(config: Config, daemon: std::sync::Arc<Daemon>, to_ui: ui::UnboundedSender<ToUi>) {
+    let notice = |text: String| {
+        let _ = to_ui.unbounded_send(ToUi::Notice(text));
+    };
+    let sign_in = match workbench::pipeline::begin_sign_in(&config.pipeline.url).await {
+        Ok(sign_in) => sign_in,
+        Err(error) => return notice(format!("{error:#}")),
+    };
+    if !workbench::pipeline::open_in_browser(&sign_in.authorize_url) {
+        notice(format!(
+            "Open this address to sign in: {}",
+            sign_in.authorize_url
+        ));
+    } else {
+        notice("Finish signing in to the pipeline in your browser.".into());
+    }
+    match sign_in.finish(&config.home).await {
+        Ok(_) => notice("Signed in to the product pipeline.".into()),
+        Err(error) => notice(format!("{error:#}")),
+    }
+    if let Ok(status) = daemon.pipeline().await {
+        let _ = to_ui.unbounded_send(ToUi::Pipeline(status));
+    }
 }
 
 /// `wb` next to this binary, else on the PATH.

@@ -86,6 +86,7 @@ fn start(repo: &Path, kind: Option<&str>, base: Base, task: &str) -> StartThread
         agent: Some("fake".into()),
         base,
         kind: kind.map(str::to_string),
+        work: None,
     }
 }
 

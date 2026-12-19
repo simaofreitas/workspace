@@ -66,6 +66,9 @@ pub struct Layout {
     pub sidebar_width: f32,
     pub events: bool,
     pub events_width: f32,
+    /// The brief panel, for threads started from pipeline work.
+    pub brief: bool,
+    pub brief_width: f32,
 }
 
 impl Default for Layout {
@@ -74,6 +77,8 @@ impl Default for Layout {
             sidebar_width: 260.,
             events: true,
             events_width: 380.,
+            brief: true,
+            brief_width: 340.,
         }
     }
 }

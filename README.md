@@ -41,6 +41,22 @@ wb start -t feature "Let office staff bulk-reschedule a technician's visits"
 
 The built-in `feature` type runs four stages: a **planner** publishes a plan, an **implementer** builds it with tests, a **reviewer** on Codex reviews the branch against the plan, and then you **approve**. Each stage's agents start from the thread branch as the stage before left it, and what they commit is merged back. Use `-a codex` to put a different agent in the `default` roles, and define your own types in the config.
 
+### Work from the product pipeline
+
+Sign in once, then start a thread from an issue, a pull request, or a link to a change, Opportunity, Proposal or Signal:
+
+```sh
+wb pipeline login                    # opens the pipeline's Google sign-in; allow "Solea workbench"
+wb start --work SOL-5640             # the brief says what to do; add a task to say more
+wb start --work SOL-5640 "Start with the API, leave the web app for later"
+```
+
+The daemon reads the work's brief from the pipeline's MCP server (`get_work_brief`) as you: the issue, its Opportunity with the customers' own words, the Proposal's pitch, designs, open questions and decisions, and the pull requests already open. It keeps the brief on the thread as a `brief` artifact, puts it ahead of the task in every agent's prompt, names the thread after the issue, and watches the issue (`linear:SOL-5640`). If the pipeline can't be read, the thread starts anyway and its feed says why.
+
+`wb pipeline brief SOL-5640` prints a brief as the agents get it (`--json` for the raw result); `wb pipeline brief` alone lists your open issues. `wb pipeline status` and `wb pipeline logout` do what they say; logging out forgets the sign-in on this machine, and disconnecting it on the pipeline's Tokens page ends it there.
+
+The sign-in is OAuth with PKCE against the pipeline's own server: the workbench registers itself, catches the browser's redirect on a loopback port, and keeps the tokens in `~/.workbench/pipeline.json`, readable only by you. Only the daemon refreshes them (each refresh token works once), and agents never see them.
+
 ### Stacks
 
 Start a thread from another thread's branch, or from your own branch, and its pull request stacks on that one's:
@@ -56,7 +72,7 @@ wb ship thr_b                        # stacked on thr_a's PR, with gh stack link
 
 | Command | What it does |
 | --- | --- |
-| `wb start "<task>"` | Start a thread in the current repository, from its freshly fetched default branch. `-t <type>` picks a thread type (`task` by default, `feature`, or your own); `-a <agent>` the agent for `default` roles; `--here` or `--from <ref>` another base; `--repo <path>` another repository; `--no-repo` a scratch folder; `-d` returns without following |
+| `wb start "<task>"` | Start a thread in the current repository, from its freshly fetched default branch. `--work <item>` picks up an issue, pull request or pipeline link with its brief. `-t <type>` picks a thread type (`task` by default, `feature`, or your own); `-a <agent>` the agent for `default` roles; `--here` or `--from <ref>` another base; `--repo <path>` another repository; `--no-repo` a scratch folder; `-d` returns without following |
 | `wb threads` | List threads, newest first |
 | `wb thread <thread>` | Show its stages, sessions, worktrees, artifacts and pull request |
 | `wb watch <thread>` | Follow a thread live from the beginning, or `--after <seq>` |
@@ -65,6 +81,7 @@ wb ship thr_b                        # stacked on thr_a's PR, with gh stack link
 | `wb artifacts <thread> [id]` | List a thread's artifacts, or read one |
 | `wb ship <thread>` | Commit what's left, push the thread branch and open a draft pull request, stacked if the thread started on another branch; `--ready` for ready for review |
 | `wb stop <thread>` | Stop the thread's agents and the stages after them |
+| `wb pipeline login` | Sign in to the product pipeline in the browser (`--no-browser` prints the address); also `status`, `logout`, and `brief [item]` |
 | `wb daemon` | Run the daemon in the foreground (other commands start it in the background when needed) |
 
 Worktrees live under `~/.workbench/worktrees/<thread>/<stage>-<role>`: inspect them, run them, or open them in Zed.
@@ -83,6 +100,12 @@ wb-app                                         # or wb-app thr_k3m9pq2x7c1a to o
 Threads waiting on you, running and done are on the left. The selected thread is in the middle: its stages, each agent with its worktree, the questions waiting for you with their buttons, and the conversation with a box to message the agent. Its live events are on the right. Ship and Stop do what `wb ship` and `wb stop` do. It starts the daemon through `wb` if it isn't running.
 
 ![A task thread asking permission](docs/app-task.png)
+
+### The brief
+
+![A thread started from SOL-5640, with its brief beside the conversation](docs/app-brief.png)
+
+A thread started with `--work` shows its brief between the conversation and the events: the issue with its state, priority and cycle; the problem with its customer and Signal counts; the three newest things customers said; the pitch; designs; open questions, with the blocking ones marked; decisions; and pull requests already open. Links open in the browser. When the daemon isn't signed in to the pipeline, the title bar offers **Sign in to the pipeline**, which runs the same sign-in as `wb pipeline login`.
 
 ### Skins and app settings
 
@@ -108,6 +131,8 @@ app:
     sidebar_width: 260
     events: true             # the live events column on the right
     events_width: 380
+    brief: true              # the brief panel, for threads started from pipeline work
+    brief_width: 340
   # dark_theme: Harbor Dark  # exact theme names, to mix skins
   # light_theme: Graphite Light
 ```
@@ -121,7 +146,7 @@ app:
 
 A skin is a GPUI Kit theme file ([schema](https://github.com/longbridge/gpui-kit/raw/refs/heads/main/.theme-schema.json)): a JSON theme set holding a dark and a light theme. To make your own, copy one from `crates/workbench-app/themes/` to `~/.workbench/themes/<name>.json`, change the colors, and set `skin: <name>`. Status colors come from `success`, `warning`, `danger`, `info` and `base.magenta` / `base.cyan`.
 
-Not there yet: starting a thread from the app (use `wb start`), picking which agent a message goes to, previews of artifacts and dev servers, the pipeline's Today and Inbox, and `solea://` links. GPUI needs Rust 1.100 or later; `rust-toolchain.toml` pins it, so rustup installs it on the first build; on Linux also `libxkbcommon-x11-dev`, `libwayland-dev` and a Vulkan driver.
+Not there yet: starting a thread from the app (use `wb start`), picking which agent a message goes to, previews of artifacts and dev servers, the pipeline's work list, Today and Inbox, answering the brief's open questions from the app, and `solea://` links. GPUI needs Rust 1.100 or later; `rust-toolchain.toml` pins it, so rustup installs it on the first build; on Linux also `libxkbcommon-x11-dev`, `libwayland-dev` and a Vulkan driver.
 
 ## Configure
 
@@ -153,6 +178,12 @@ threads:
 
 A role is an agent name (`implementer: claude`) or a map: `agent`, `prompt` (its instructions, put before the task), `publishes` (the artifact kind it's asked to publish), and `auto_allow` (answer its permission requests with "allow once" without asking, for roles you trust alone in their worktree). A stage can be `parallel`, `blind`, `interactive` (the agents stay open for `wb say` until stopped, like `task`), or a `gate`. `default` as an agent means the thread's agent: `default_agent`, or `-a`. Your types are added to the built-in `task` and `feature`, or replace them by name.
 
+```yaml
+pipeline:
+  url: https://productpipeline.solea.ai     # the default
+  brief_on_start: true                      # read the brief for threads started with --work
+```
+
 Any agent that speaks the [Agent Client Protocol](https://agentclientprotocol.com) can be added by its command.
 
 ## How it works
@@ -163,14 +194,15 @@ Any agent that speaks the [Agent Client Protocol](https://agentclientprotocol.co
 - **Artifacts over MCP.** Each agent gets an MCP server called `workbench` (`wb mcp`, started by the agent) with `publish_artifact`, `list_artifacts` and `read_artifact`. Blind roles can't read each other's until a later stage. The next stage's prompt lists what it can read.
 - **Events.** Each thread's events are numbered from 1 with no gaps. `GET /threads/{id}/feed?after=n` streams them as server-sent events, backlog first, so a client that reconnects misses nothing. The desktop app will use the same API.
 - **Shipping.** `wb ship` pushes the thread branch and runs `gh pr create --draft`, or, when the thread started on a branch other than the default, `gh stack link --base <trunk> <below> <branch>`, which links the two pull requests as a stack.
-- **Local only.** Nothing leaves the machine except what the agents send to their providers and what `wb ship` pushes to GitHub.
+- **The pipeline over MCP.** The daemon calls the product pipeline's MCP server at `<url>/mcp` (stateless JSON-RPC) with its own OAuth tokens, refreshing them a minute before they run out or when a call is refused. `GET /pipeline` says whether it is signed in; `GET /pipeline/brief?item=` reads a brief. The brief is kept on the thread as it was read, so the agents and the app see the same thing.
+- **Local only.** Nothing leaves the machine except what the agents send to their providers, what `wb ship` pushes to GitHub, and the daemon's reads from the product pipeline.
 
-Code: `crates/workbench/src`: `schema.rs` (records), `store.rs` (SQLite), `config.rs` (agents and thread types), `daemon.rs` (state, gates, artifacts, shipping), `engine.rs` (stages), `runner.rs` (one ACP session), `mcp.rs` (the agents' MCP server), `worktree.rs` (git), `api.rs` (HTTP), `client.rs` and `bin/wb.rs` (CLI), `bin/fake_agent.rs`.
+Code: `crates/workbench/src`: `schema.rs` (records), `store.rs` (SQLite), `config.rs` (agents and thread types), `daemon.rs` (state, gates, artifacts, shipping), `engine.rs` (stages), `runner.rs` (one ACP session), `mcp.rs` (the agents' MCP server), `pipeline.rs` (sign-in to and briefs from the product pipeline), `worktree.rs` (git), `api.rs` (HTTP), `client.rs` and `bin/wb.rs` (CLI), `bin/fake_agent.rs`.
 
 ## Develop
 
 ```sh
-cargo test                 # unit tests, plus threads run end to end against wb-fake-agent and a fake gh
+cargo test                 # unit tests, plus threads run end to end against wb-fake-agent, a fake gh and a stand-in pipeline
 cargo clippy --all-targets
 ```
 

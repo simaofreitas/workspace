@@ -19,6 +19,9 @@
 //!       - name: merge
 //!         roles:
 //!           checker: { agent: claude, publishes: review }
+//! pipeline:
+//!   url: https://productpipeline.solea.ai
+//!   brief_on_start: true
 //! ```
 
 use anyhow::{Context, Result};
@@ -45,6 +48,26 @@ pub struct Config {
     pub wb: Option<PathBuf>,
     /// The `gh` command used to open pull requests and stacks.
     pub gh: String,
+    pub pipeline: PipelineConfig,
+}
+
+/// The product pipeline the daemon signs in to, and what it reads from it.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PipelineConfig {
+    pub url: String,
+    /// Read the work's brief when a thread starts from an issue, pull request or pipeline link, and give it to the
+    /// agents with the task.
+    pub brief_on_start: bool,
+}
+
+impl Default for PipelineConfig {
+    fn default() -> Self {
+        Self {
+            url: crate::pipeline::DEFAULT_URL.into(),
+            brief_on_start: true,
+        }
+    }
 }
 
 /// How a kind of thread runs: its stages in order.
@@ -121,6 +144,8 @@ struct File {
     threads: BTreeMap<String, ThreadType>,
     wb: Option<PathBuf>,
     gh: Option<String>,
+    #[serde(default)]
+    pipeline: PipelineConfig,
 }
 
 impl Config {
@@ -160,6 +185,7 @@ impl Config {
             threads,
             wb: file.wb,
             gh: file.gh.unwrap_or_else(|| "gh".into()),
+            pipeline: file.pipeline,
         })
     }
 
@@ -274,5 +300,19 @@ mod tests {
         let config = Config::load_from(home.path().into()).unwrap();
         assert_eq!(config.agents["fake"], "wb-fake-agent");
         assert!(config.agents.contains_key("claude"));
+        assert_eq!(config.pipeline, PipelineConfig::default());
+    }
+
+    #[test]
+    fn config_file_can_point_at_another_pipeline() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.yaml"),
+            "pipeline:\n  url: http://localhost:8000\n  brief_on_start: false\n",
+        )
+        .unwrap();
+        let config = Config::load_from(home.path().into()).unwrap();
+        assert_eq!(config.pipeline.url, "http://localhost:8000");
+        assert!(!config.pipeline.brief_on_start);
     }
 }

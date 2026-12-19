@@ -25,8 +25,14 @@ struct Cli {
 enum Command {
     /// Start a thread: agents work on the task, each in its own git worktree.
     Start {
-        /// What the agents should do.
+        /// What the agents should do. Optional with --work, whose brief then says it.
+        #[arg(default_value = "")]
         task: String,
+        /// Pick up a piece of work: an issue such as SOL-1234, a pull request (owner/repo#12 or its link), or a link
+        /// to a pipeline change, Opportunity, Proposal or Signal. Its brief from the product pipeline goes to the
+        /// agents with the task.
+        #[arg(long, short)]
+        work: Option<String>,
         /// A thread type from the config: task (one agent, the default), feature, or your own.
         #[arg(long = "type", short = 't')]
         kind: Option<String>,
@@ -82,6 +88,11 @@ enum Command {
         #[arg(long)]
         ready: bool,
     },
+    /// Sign in to the product pipeline and read from it.
+    Pipeline {
+        #[command(subcommand)]
+        command: PipelineCommand,
+    },
     /// Run the daemon in the foreground. Other commands start it in the background when needed.
     Daemon,
     /// The MCP server agents get as `workbench`. The daemon starts it; you don't need to.
@@ -94,6 +105,27 @@ enum Command {
     },
 }
 
+#[derive(Subcommand)]
+enum PipelineCommand {
+    /// Sign in with your Solea Google account in the browser. The daemon then reads the pipeline as you.
+    Login {
+        /// Print the sign-in address instead of opening the browser.
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// Say whether you're signed in, and to which pipeline.
+    Status,
+    /// Forget the sign-in on this machine. Disconnect it on the pipeline's Tokens page to end it there too.
+    Logout,
+    /// Print the brief for a piece of work, or your open issues without one.
+    Brief {
+        item: Option<String>,
+        /// The raw JSON rather than the text the agents get.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -101,6 +133,25 @@ async fn main() -> Result<()> {
         return workbench::mcp::serve(url, session).await;
     }
     let config = Config::load()?;
+    if let Command::Pipeline {
+        command: PipelineCommand::Login { no_browser },
+    } = &cli.command
+    {
+        return login(&config, *no_browser).await;
+    }
+    if let Command::Pipeline {
+        command: PipelineCommand::Logout,
+    } = &cli.command
+    {
+        if workbench::pipeline::Credentials::forget(&config.home)? {
+            println!(
+                "Signed out on this machine. Disconnect \"Solea workbench\" on the pipeline's Tokens page to end it there too."
+            );
+        } else {
+            println!("You weren't signed in.");
+        }
+        return Ok(());
+    }
     if let Command::Daemon = cli.command {
         tracing_subscriber::fmt()
             .with_env_filter(
@@ -115,6 +166,7 @@ async fn main() -> Result<()> {
     match cli.command {
         Command::Start {
             task,
+            work,
             kind,
             repo,
             no_repo,
@@ -140,6 +192,7 @@ async fn main() -> Result<()> {
                     agent,
                     base,
                     kind,
+                    work,
                 })
                 .await?;
             println!("{}  {}  ({})", thread.id, thread.title, thread.kind);
@@ -195,6 +248,25 @@ async fn main() -> Result<()> {
                 None => println!("{}", shipped.url),
             }
         }
+        Command::Pipeline { command } => match command {
+            PipelineCommand::Status => {
+                let status = daemon.pipeline().await?;
+                if status.signed_in {
+                    println!("Signed in to {}", status.url);
+                } else {
+                    println!("Not signed in to {}. Run: wb pipeline login", status.url);
+                }
+            }
+            PipelineCommand::Brief { item, json } => {
+                let brief = daemon.brief(item.as_deref()).await?;
+                if json || item.is_none() {
+                    println!("{}", serde_json::to_string_pretty(&brief)?);
+                } else {
+                    println!("{}", workbench::pipeline::brief_markdown(&brief));
+                }
+            }
+            PipelineCommand::Login { .. } | PipelineCommand::Logout => unreachable!(),
+        },
         Command::Daemon | Command::Mcp { .. } => unreachable!(),
     }
     Ok(())
@@ -450,6 +522,22 @@ fn label(value: &impl serde::Serialize) -> String {
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))
         .unwrap_or_default()
+}
+
+async fn login(config: &Config, no_browser: bool) -> Result<()> {
+    let sign_in = workbench::pipeline::begin_sign_in(&config.pipeline.url).await?;
+    let opened = !no_browser && workbench::pipeline::open_in_browser(&sign_in.authorize_url);
+    if opened {
+        println!("Opened the pipeline's sign-in in your browser. Waiting for you to allow it…");
+    } else {
+        println!(
+            "Open this address to sign in, then allow the workbench:\n\n  {}\n",
+            sign_in.authorize_url
+        );
+    }
+    let credentials = sign_in.finish(&config.home).await?;
+    println!("Signed in to {}.", credentials.url);
+    Ok(())
 }
 
 fn current_repo() -> Option<String> {

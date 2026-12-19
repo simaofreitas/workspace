@@ -136,6 +136,20 @@ impl Daemon {
         Ok(())
     }
 
+    pub async fn pipeline(&self) -> Result<crate::pipeline::Status> {
+        self.send(self.http.get(format!("{}/pipeline", self.base)))
+            .await
+    }
+
+    /// The pipeline's brief for a piece of work, or the person's own open issues, read by the daemon as them.
+    pub async fn brief(&self, item: Option<&str>) -> Result<serde_json::Value> {
+        let mut request = self.http.get(format!("{}/pipeline/brief", self.base));
+        if let Some(item) = item {
+            request = request.query(&[("item", item)]);
+        }
+        self.send(request).await
+    }
+
     pub async fn decide(&self, gate: &str, choice: &str) -> Result<()> {
         let _: serde_json::Value = self
             .send(

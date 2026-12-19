@@ -8,6 +8,7 @@ pub mod config;
 pub mod daemon;
 pub mod engine;
 pub mod mcp;
+pub mod pipeline;
 pub mod runner;
 pub mod schema;
 pub mod store;

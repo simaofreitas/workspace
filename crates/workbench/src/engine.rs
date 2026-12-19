@@ -4,6 +4,7 @@
 
 use crate::config::{RoleConfig, StageSpec, ThreadType};
 use crate::daemon::Daemon;
+use crate::pipeline;
 use crate::runner::{self, McpLaunch, RunOptions};
 use crate::schema::{
     Actor, Agent, AgentKind, Billing, EventType, NewEvent, SCHEMA_VERSION, Session, SessionStatus,
@@ -274,10 +275,11 @@ async fn run_session(
     outcome
 }
 
-/// The task as the person wrote it, with the role's instructions, the artifacts it can read, and what to publish.
-/// A role with none of those gets the task alone.
+/// The task as the person wrote it, with the role's instructions, why the work exists when the thread came from the
+/// pipeline, the artifacts it can read, and what to publish. A role with none of those gets the task alone.
 fn prompt_for(daemon: &Daemon, session: &str, role: &RoleConfig, task: &str) -> Result<String> {
     let visible = daemon.visible_artifacts(session)?;
+    let (briefs, published): (Vec<_>, Vec<_>) = visible.iter().partition(|a| a.kind == "brief");
     if role.prompt.is_none() && role.publishes.is_none() && visible.is_empty() {
         return Ok(task.to_string());
     }
@@ -286,13 +288,21 @@ fn prompt_for(daemon: &Daemon, session: &str, role: &RoleConfig, task: &str) -> 
         prompt.push_str(instructions.trim());
         prompt.push_str("\n\n");
     }
+    for brief in &briefs {
+        let body: serde_json::Value = serde_json::from_str(&brief.body).unwrap_or_default();
+        prompt.push_str(&format!(
+            "Why this work exists, from the product pipeline (artifact {}):\n\n{}\n\n",
+            brief.id,
+            pipeline::brief_markdown(&body)
+        ));
+    }
     prompt.push_str("Task: ");
     prompt.push_str(task.trim());
-    if !visible.is_empty() {
+    if !published.is_empty() {
         prompt.push_str(
             "\n\nWork already published on this thread. Read what you need with the workbench `read_artifact` tool:\n",
         );
-        for artifact in &visible {
+        for artifact in &published {
             prompt.push_str(&format!(
                 "- {}: {} from {}, \"{}\"\n",
                 artifact.id, artifact.kind, artifact.role, artifact.title

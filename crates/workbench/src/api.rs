@@ -33,6 +33,8 @@ pub fn router(daemon: Arc<Daemon>) -> Router {
         )
         .route("/sessions/{id}/artifacts/{artifact}", get(read_artifact))
         .route("/gates/{id}", post(decide))
+        .route("/pipeline", get(pipeline_status))
+        .route("/pipeline/brief", get(pipeline_brief))
         .with_state(daemon)
 }
 
@@ -233,4 +235,28 @@ async fn decide(
 ) -> Answer<serde_json::Value> {
     daemon.decide(&id, &body.choice)?;
     Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn pipeline_status(State(daemon): State<Arc<Daemon>>) -> Json<crate::pipeline::Status> {
+    Json(daemon.pipeline.status())
+}
+
+#[derive(Deserialize)]
+struct BriefFor {
+    /// The piece of work; without it, the person's own open issues.
+    #[serde(default)]
+    item: Option<String>,
+}
+
+async fn pipeline_brief(
+    State(daemon): State<Arc<Daemon>>,
+    Query(q): Query<BriefFor>,
+) -> Answer<serde_json::Value> {
+    let item = q.item.filter(|i| !i.trim().is_empty());
+    daemon
+        .pipeline
+        .work_brief(item.as_deref())
+        .await
+        .map(Json)
+        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("{e:#}")))
 }

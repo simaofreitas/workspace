@@ -2,6 +2,7 @@
 //! It talks to the same daemon as `wb`, over the same API.
 
 mod bridge;
+mod brief;
 mod look;
 mod view;
 

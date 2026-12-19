@@ -11,7 +11,9 @@ use gpui_kit::*;
 use std::collections::HashSet;
 use tokio::sync::mpsc::UnboundedSender;
 use workbench::config::Config;
-use workbench::schema::{Artifact, Event, EventType, Session, StageStatus, Thread, ThreadStatus};
+use workbench::schema::{
+    ActorKind, Artifact, Event, EventType, Session, StageStatus, Thread, ThreadStatus,
+};
 
 /// A question waiting for the person, from an agent or a gate between stages.
 struct Question {
@@ -32,6 +34,8 @@ pub struct Workbench {
     events: Vec<Event>,
     notice: Option<String>,
     message: Entity<InputState>,
+    /// Whether the daemon is signed in to the product pipeline; None until it says.
+    pipeline: Option<workbench::pipeline::Status>,
 }
 
 impl Workbench {
@@ -80,6 +84,7 @@ impl Workbench {
             events: vec![],
             notice: None,
             message,
+            pipeline: None,
         }
     }
 
@@ -114,6 +119,7 @@ impl Workbench {
                 }
             }
             ToUi::Notice(text) => self.notice = Some(text),
+            ToUi::Pipeline(status) => self.pipeline = Some(status),
         }
         cx.notify();
     }
@@ -214,7 +220,7 @@ fn status_word(value: &impl serde::Serialize) -> String {
 }
 
 // Status colors come from the skin, so every theme file can set them.
-fn amber(theme: &Theme) -> Hsla {
+pub(crate) fn amber(theme: &Theme) -> Hsla {
     theme.warning
 }
 
@@ -243,7 +249,7 @@ fn dot(color: Hsla) -> Div {
     div().size(px(7.)).rounded_full().bg(color).flex_none()
 }
 
-fn chip(text: impl Into<SharedString>, theme: &Theme) -> Div {
+pub(crate) fn chip(text: impl Into<SharedString>, theme: &Theme) -> Div {
     div()
         .px_1p5()
         .py_0p5()
@@ -255,7 +261,7 @@ fn chip(text: impl Into<SharedString>, theme: &Theme) -> Div {
         .child(text.into())
 }
 
-fn section_label(text: impl Into<SharedString>, theme: &Theme) -> Div {
+pub(crate) fn section_label(text: impl Into<SharedString>, theme: &Theme) -> Div {
     div()
         .px_2()
         .pb_1()
@@ -268,7 +274,15 @@ fn section_label(text: impl Into<SharedString>, theme: &Theme) -> Div {
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let events = cx.global::<Look>().layout.events;
+        let layout = cx.global::<Look>().layout.clone();
+        let look = cx.global::<Look>().clone();
+        let brief = self
+            .artifacts
+            .iter()
+            .rev()
+            .find(|a| a.kind == "brief")
+            .and_then(|a| serde_json::from_str::<serde_json::Value>(&a.body).ok())
+            .filter(|_| layout.brief);
         v_flex()
             .size_full()
             .bg(theme.background)
@@ -281,7 +295,10 @@ impl Render for Workbench {
                     .min_h_0()
                     .child(self.render_sidebar(cx))
                     .child(self.render_thread(window, cx))
-                    .when(events, |el| el.child(self.render_events(cx))),
+                    .children(
+                        brief.map(|b| crate::brief::panel(&b, layout.brief_width, &theme, &look)),
+                    )
+                    .when(layout.events, |el| el.child(self.render_events(cx))),
             )
     }
 }
@@ -332,6 +349,35 @@ impl Workbench {
                     .text_xs()
                     .text_color(red(&theme))
                     .child(format!("config: {error}"))
+            }))
+            .children(self.pipeline.clone().map(|status| {
+                if status.signed_in {
+                    h_flex()
+                        .id("pipeline")
+                        .gap_1p5()
+                        .px_2()
+                        .py_0p5()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(dot(green(&theme)))
+                        .child("pipeline")
+                } else {
+                    h_flex()
+                        .id("pipeline")
+                        .gap_1p5()
+                        .px_2()
+                        .py_0p5()
+                        .rounded(theme.radius)
+                        .text_xs()
+                        .text_color(theme.foreground)
+                        .cursor_pointer()
+                        .hover(|el| el.bg(theme.secondary))
+                        .on_click(cx.listener(|this, _, _, _| {
+                            let _ = this.net.send(ToNet::PipelineSignIn);
+                        }))
+                        .child(dot(amber(&theme)))
+                        .child("Sign in to the pipeline")
+                }
             }))
             .child(
                 div()
@@ -715,6 +761,9 @@ impl Workbench {
                 EventType::SessionTool => {
                     tool_line(event, &ended).map(|t| (t, theme.muted_foreground))
                 }
+                EventType::ArtifactCreated if event.actor.kind == ActorKind::Integration => {
+                    Some((format!("◆ {}", event.summary), violet(&theme)))
+                }
                 EventType::ArtifactCreated => {
                     Some((format!("◆ published {}", event.summary), violet(&theme)))
                 }
@@ -726,6 +775,8 @@ impl Workbench {
             }
             let who = if event.kind == EventType::UserMessage {
                 "you".to_string()
+            } else if event.actor.kind == ActorKind::Integration {
+                event.actor.id.clone()
             } else {
                 self.role_of(&event.session)
             };

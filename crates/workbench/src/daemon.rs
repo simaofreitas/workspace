@@ -3,9 +3,10 @@
 
 use crate::config::Config;
 use crate::engine;
+use crate::pipeline;
 use crate::schema::{
-    Actor, Artifact, Event, EventType, NewEvent, Origin, SCHEMA_VERSION, SessionStatus, StageState,
-    StageStatus, Thread, ThreadStatus, new_id,
+    Actor, ActorKind, Artifact, Event, EventType, NewEvent, Origin, SCHEMA_VERSION, SessionStatus,
+    StageState, StageStatus, Thread, ThreadStatus, new_id,
 };
 use crate::store::Store;
 use crate::worktree::{self, Base};
@@ -27,6 +28,7 @@ pub struct Daemon {
     inboxes: Mutex<HashMap<String, mpsc::UnboundedSender<Input>>>,
     stopping: Mutex<HashSet<String>>,
     pub target: String,
+    pub pipeline: pipeline::Client,
 }
 
 /// What a person sends to a running session.
@@ -62,6 +64,11 @@ pub struct StartThread {
     /// A thread type from the config: `task` (one agent you talk to) unless asked otherwise.
     #[serde(default, rename = "type")]
     pub kind: Option<String>,
+    /// The piece of work this thread picks up: an issue such as `SOL-1234`, a pull request (`owner/repo#12` or its
+    /// link), or a link to a pipeline change, Opportunity, Proposal or Signal. Its brief is read from the pipeline
+    /// and given to the agents with the task.
+    #[serde(default)]
+    pub work: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,7 +81,9 @@ pub struct Shipped {
 impl Daemon {
     pub fn new(config: Config, store: Store) -> Arc<Self> {
         let (feed, _) = broadcast::channel(4096);
+        let pipeline = pipeline::Client::new(config.home.clone(), &config.pipeline.url);
         Arc::new(Self {
+            pipeline,
             store,
             config,
             feed,
@@ -159,9 +168,17 @@ impl Daemon {
 
     /// Start a thread of the given type and run it in the background.
     pub fn start_thread(self: &Arc<Self>, request: StartThread) -> Result<Thread> {
-        if request.task.trim().is_empty() {
-            bail!("say what the agents should do");
-        }
+        let work = request
+            .work
+            .as_deref()
+            .map(str::trim)
+            .filter(|w| !w.is_empty())
+            .map(str::to_string);
+        let task = match (&work, request.task.trim()) {
+            (_, task) if !task.is_empty() => task.to_string(),
+            (Some(work), _) => format!("Pick up {work}: do what its brief asks."),
+            (None, _) => bail!("say what the agents should do"),
+        };
         let kind = request.kind.clone().unwrap_or_else(|| "task".into());
         let plan = self
             .config
@@ -193,9 +210,11 @@ impl Daemon {
             schema_version: SCHEMA_VERSION,
             id: new_id("thr"),
             kind: kind.clone(),
-            title: title_of(&request.task),
+            title: title_of(&task),
             owner: self.config.owner.clone(),
-            origin: Origin::manual(),
+            origin: work
+                .as_deref()
+                .map_or_else(Origin::manual, pipeline::origin_of),
             status: ThreadStatus::Queued,
             repo: None,
             branch: None,
@@ -225,17 +244,91 @@ impl Daemon {
             thread.base_sha = Some(sha);
             thread.base_ref = Some(from);
         }
+        if !thread.origin.reference.is_empty() {
+            thread.watches.push(thread.origin.reference.clone());
+        }
         self.store.put_thread(&thread)?;
         self.emit(
             &thread.id,
             NewEvent::new(EventType::ThreadCreated, Actor::person(&thread.owner))
                 .summary(&thread.title)
-                .data(json!({ "task": request.task, "type": kind, "base": thread.base_ref })),
+                .data(json!({ "task": task, "type": kind, "base": thread.base_ref, "work": work })),
         )?;
         let daemon = self.clone();
-        let (id, task) = (thread.id.clone(), request.task.clone());
-        tokio::spawn(async move { engine::run(daemon, id, plan, task, default_agent).await });
+        let id = thread.id.clone();
+        let brief_on_start = self.config.pipeline.brief_on_start;
+        tokio::spawn(async move {
+            let task = match work.filter(|_| brief_on_start) {
+                Some(work) => daemon.with_brief(&id, &work, task).await,
+                None => task,
+            };
+            engine::run(daemon, id, plan, task, default_agent).await
+        });
         Ok(thread)
+    }
+
+    /// Read the work's brief from the pipeline and keep it on the thread as a `brief` artifact, which every session's
+    /// prompt opens with. When the pipeline can't be read the thread goes on with the task alone, and the feed says
+    /// why.
+    async fn with_brief(&self, thread: &str, work: &str, task: String) -> String {
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(45),
+            self.pipeline.work_brief(Some(work)),
+        )
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("the pipeline took longer than 45 seconds")));
+        let brief = match read {
+            Ok(brief) => brief,
+            Err(error) => {
+                let _ = self.emit(
+                    thread,
+                    NewEvent::new(EventType::IntegrationEvent, Actor::system())
+                        .summary(format!("Couldn't read the brief for {work}: {error:#}"))
+                        .data(json!({ "source": "pipeline", "kind": "brief", "ref": work, "state": "failed" })),
+                );
+                return task;
+            }
+        };
+        if let Err(error) = self.keep_brief(thread, work, &brief) {
+            tracing::warn!("keeping the brief failed: {error:#}");
+        }
+        task
+    }
+
+    fn keep_brief(&self, thread: &str, work: &str, brief: &serde_json::Value) -> Result<Artifact> {
+        let title = pipeline::brief_title(brief).unwrap_or_else(|| work.to_string());
+        let artifact = Artifact {
+            schema_version: SCHEMA_VERSION,
+            id: new_id("art"),
+            thread: thread.into(),
+            produced_by: "pipeline".into(),
+            stage: String::new(),
+            role: "pipeline".into(),
+            kind: "brief".into(),
+            title: title.clone(),
+            body: serde_json::to_string_pretty(brief)?,
+            created_at: Utc::now(),
+        };
+        self.store.put_artifact(&artifact)?;
+        let generic = format!("Pick up {work}: do what its brief asks.");
+        self.store.update_thread(thread, |t| {
+            if t.title == title_of(&generic) {
+                t.title = title_of(&title);
+            }
+        })?;
+        self.emit(
+            thread,
+            NewEvent::new(
+                EventType::ArtifactCreated,
+                Actor {
+                    kind: ActorKind::Integration,
+                    id: "pipeline".into(),
+                },
+            )
+            .summary(format!("brief: {title}"))
+            .data(json!({ "artifact": artifact.id, "kind": "brief", "role": "pipeline" })),
+        )?;
+        Ok(artifact)
     }
 
     pub fn register_inbox(&self, session: &str) -> mpsc::UnboundedReceiver<Input> {
