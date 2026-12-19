@@ -1,0 +1,398 @@
+//! One agent session over ACP: start the agent in its worktree, send the task, turn its updates into events, and put
+//! its permission requests to a person. After each turn the session waits for the person's next message or a stop.
+
+use crate::daemon::{Daemon, Input, PendingGate};
+use crate::schema::{Actor, EventType, NewEvent, SessionStatus, ThreadStatus, new_id};
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::ConnectionTo;
+use agent_client_protocol::v1::schema::{
+    CancelNotification, ContentBlock, InitializeRequest, NewSessionRequest, PromptRequest,
+    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    SelectedPermissionOutcome, SessionNotification, SessionUpdate, TextContent,
+};
+use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client};
+use anyhow::{Context, Result, anyhow};
+use serde_json::{Value, json};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::sync::{mpsc, oneshot};
+
+/// Text this long or longer, or ending a paragraph, is filed as one event rather than held for more.
+const FLUSH_AT: usize = 600;
+
+/// Starts the agent with `sh` so it runs in the worktree and never sees `ANTHROPIC_API_KEY`: with that set, Claude
+/// Code bills the API instead of the person's plan.
+const LAUNCH: &str = "unset ANTHROPIC_API_KEY; cd \"$1\" || exit 1; shift; exec \"$@\"";
+
+/// Run the session until the agent's process ends or a person stops it. Returns the last stop reason.
+pub async fn run(
+    daemon: Arc<Daemon>,
+    thread: &str,
+    session: &str,
+    command: &str,
+    cwd: &Path,
+    task: &str,
+    mut inbox: mpsc::UnboundedReceiver<Input>,
+) -> Result<String> {
+    let words = shell_words(command)?;
+    let agent = AcpAgent::new(
+        AcpAgentConfig::new("sh")
+            .arg("-c")
+            .arg(LAUNCH)
+            .arg("wb-agent")
+            .arg(cwd.to_string_lossy())
+            .args(words),
+    );
+    let text = Arc::new(Mutex::new(Pending::default()));
+    let recorder = Recorder {
+        daemon: daemon.clone(),
+        thread: thread.into(),
+        session: session.into(),
+        text,
+    };
+
+    let on_update = recorder.clone();
+    let on_permission = recorder.clone();
+    let task = task.to_string();
+    let cwd = cwd.to_path_buf();
+    // Set when a person stops the session, so the agent's exit after its input closes doesn't count as a failure.
+    let stopping = Arc::new(AtomicBool::new(false));
+    let stop_flag = stopping.clone();
+    let result = Client
+        .v1()
+        .name("workbench")
+        .on_receive_notification(
+            async move |note: SessionNotification, _cx| {
+                on_update.update(note.update);
+                Ok(())
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .on_receive_request(
+            async move |request: RequestPermissionRequest, responder, cx| {
+                let (tx, rx) = oneshot::channel();
+                on_permission.open_gate(&request, tx);
+                cx.spawn(async move {
+                    let outcome = match rx.await.ok().flatten() {
+                        Some(option) => RequestPermissionOutcome::Selected(
+                            SelectedPermissionOutcome::new(option),
+                        ),
+                        None => RequestPermissionOutcome::Cancelled,
+                    };
+                    responder.respond(RequestPermissionResponse::new(outcome))
+                })
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .connect_with(agent, async move |cx: ConnectionTo<Agent>| {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let created = cx
+                .send_request(NewSessionRequest::new(cwd))
+                .block_task()
+                .await?;
+            let acp_session = created.session_id;
+            let _ = recorder
+                .daemon
+                .store
+                .update_session(&recorder.session, |s| {
+                    s.acp_session = Some(acp_session.to_string());
+                });
+
+            let mut next = Some(task);
+            let mut last = String::from("end_turn");
+            while let Some(message) = next.take() {
+                recorder.daemon.set_status(
+                    &recorder.thread,
+                    &recorder.session,
+                    ThreadStatus::Running,
+                    SessionStatus::Working,
+                );
+                let prompt = cx
+                    .send_request(PromptRequest::new(
+                        acp_session.clone(),
+                        vec![ContentBlock::Text(TextContent::new(message))],
+                    ))
+                    .block_task();
+                tokio::pin!(prompt);
+                let response = loop {
+                    tokio::select! {
+                        response = &mut prompt => break response,
+                        input = inbox.recv() => match input {
+                            Some(Input::Stop) | None => {
+                                stop_flag.store(true, Ordering::SeqCst);
+                                recorder.daemon.cancel_gates(&recorder.session);
+                                cx.send_notification(CancelNotification::new(acp_session.clone()))?;
+                                recorder.flush();
+                                return Ok("stopped".to_string());
+                            }
+                            Some(Input::Say(text)) => next = Some(text),
+                        },
+                    }
+                };
+                recorder.flush();
+                last = stop_reason(&response?.stop_reason);
+                if next.is_none() {
+                    recorder.daemon.set_status(
+                        &recorder.thread,
+                        &recorder.session,
+                        ThreadStatus::Waiting,
+                        SessionStatus::Idle,
+                    );
+                    next = match inbox.recv().await {
+                        Some(Input::Say(text)) => Some(text),
+                        Some(Input::Stop) | None => {
+                            stop_flag.store(true, Ordering::SeqCst);
+                            return Ok("stopped".to_string());
+                        }
+                    };
+                }
+            }
+            Ok(last)
+        })
+        .await;
+    match result {
+        Err(_) if stopping.load(Ordering::SeqCst) => Ok("stopped".to_string()),
+        other => other.map_err(|error| anyhow!("{error}")),
+    }
+}
+
+#[derive(Default)]
+struct Pending {
+    message: String,
+    thought: String,
+}
+
+/// Files a session's updates as events, holding streamed text until it makes a readable piece.
+#[derive(Clone)]
+struct Recorder {
+    daemon: Arc<Daemon>,
+    thread: String,
+    session: String,
+    text: Arc<Mutex<Pending>>,
+}
+
+impl Recorder {
+    fn update(&self, update: SessionUpdate) {
+        match update {
+            SessionUpdate::AgentMessageChunk(chunk) => self.add(text_of(&chunk.content), false),
+            SessionUpdate::AgentThoughtChunk(chunk) => self.add(text_of(&chunk.content), true),
+            SessionUpdate::ToolCall(call) => {
+                self.flush();
+                self.file(
+                    NewEvent::new(EventType::SessionTool, Actor::session(&self.session))
+                        .summary(&call.title)
+                        .data(json!({ "tool_call": call.tool_call_id.to_string(), "kind": to_value(&call.kind), "status": to_value(&call.status) })),
+                );
+            }
+            SessionUpdate::ToolCallUpdate(update) => {
+                let Some(status) = update.fields.status else {
+                    return;
+                };
+                self.flush();
+                self.file(
+                    NewEvent::new(EventType::SessionTool, Actor::session(&self.session))
+                        .summary(update.fields.title.clone().unwrap_or_default())
+                        .data(json!({ "tool_call": update.tool_call_id.to_string(), "status": to_value(&status) })),
+                );
+            }
+            SessionUpdate::Plan(plan) => {
+                self.flush();
+                let entries: Vec<Value> = plan
+                    .entries
+                    .iter()
+                    .map(|e| json!({ "content": e.content, "status": to_value(&e.status) }))
+                    .collect();
+                self.file(
+                    NewEvent::new(EventType::SessionPlan, Actor::session(&self.session))
+                        .summary(format!("Plan with {} steps", entries.len()))
+                        .data(json!({ "entries": entries })),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn add(&self, text: String, thought: bool) {
+        let ready = {
+            let mut pending = self.text.lock().unwrap();
+            let buffer = if thought {
+                &mut pending.thought
+            } else {
+                &mut pending.message
+            };
+            buffer.push_str(&text);
+            take_ready(buffer)
+        };
+        if let Some(piece) = ready {
+            self.file_text(piece, thought);
+        }
+    }
+
+    /// File whatever text is still held.
+    fn flush(&self) {
+        let (message, thought) = {
+            let mut pending = self.text.lock().unwrap();
+            (
+                std::mem::take(&mut pending.message),
+                std::mem::take(&mut pending.thought),
+            )
+        };
+        if !thought.trim().is_empty() {
+            self.file_text(thought, true);
+        }
+        if !message.trim().is_empty() {
+            self.file_text(message, false);
+        }
+    }
+
+    fn file_text(&self, text: String, thought: bool) {
+        let kind = if thought {
+            EventType::SessionThought
+        } else {
+            EventType::SessionMessage
+        };
+        self.file(NewEvent::new(kind, Actor::session(&self.session)).data(json!({ "text": text })));
+    }
+
+    fn file(&self, event: NewEvent) {
+        if let Err(error) = self.daemon.emit(&self.thread, event.session(&self.session)) {
+            tracing::warn!(thread = %self.thread, "could not record an event: {error:#}");
+        }
+    }
+
+    fn open_gate(
+        &self,
+        request: &RequestPermissionRequest,
+        answer: oneshot::Sender<Option<String>>,
+    ) {
+        self.flush();
+        let gate = new_id("gat");
+        let options: Vec<(String, String)> = request
+            .options
+            .iter()
+            .map(|o| {
+                (
+                    o.option_id.to_string(),
+                    to_value(&o.kind).as_str().unwrap_or("").to_string(),
+                )
+            })
+            .collect();
+        let title = request
+            .tool_call
+            .fields
+            .title
+            .clone()
+            .unwrap_or_else(|| "The agent asks for permission".into());
+        self.daemon.open_gate(
+            gate.clone(),
+            PendingGate {
+                thread: self.thread.clone(),
+                session: self.session.clone(),
+                options: options.clone(),
+                answer,
+            },
+        );
+        self.file(
+            NewEvent::new(EventType::GateOpened, Actor::session(&self.session)).summary(&title).data(json!({
+                "gate": gate,
+                "options": request.options.iter().map(|o| json!({ "id": o.option_id.to_string(), "name": o.name, "kind": to_value(&o.kind) })).collect::<Vec<_>>(),
+            })),
+        );
+        self.daemon.set_status(
+            &self.thread,
+            &self.session,
+            ThreadStatus::Waiting,
+            SessionStatus::Waiting,
+        );
+    }
+}
+
+/// The part of `buffer` that reads well on its own: up to the last paragraph break, or everything once it is long.
+fn take_ready(buffer: &mut String) -> Option<String> {
+    if let Some(end) = buffer.rfind("\n\n") {
+        let rest = buffer.split_off(end + 2);
+        return Some(std::mem::replace(buffer, rest));
+    }
+    if buffer.len() >= FLUSH_AT {
+        return Some(std::mem::take(buffer));
+    }
+    None
+}
+
+fn text_of(content: &ContentBlock) -> String {
+    match content {
+        ContentBlock::Text(text) => text.text.clone(),
+        _ => String::new(),
+    }
+}
+
+fn to_value<T: serde::Serialize>(value: &T) -> Value {
+    serde_json::to_value(value).unwrap_or(Value::Null)
+}
+
+fn stop_reason<T: serde::Serialize>(reason: &T) -> String {
+    to_value(reason).as_str().unwrap_or("end_turn").to_string()
+}
+
+/// Split a command line the way a shell would, without running one.
+fn shell_words(command: &str) -> Result<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote: Option<char> = None;
+    let mut started = false;
+    for c in command.chars() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => word.push(c),
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                started = true;
+            }
+            (None, c) if c.is_whitespace() => {
+                if started {
+                    words.push(std::mem::take(&mut word));
+                    started = false;
+                }
+            }
+            (None, c) => {
+                word.push(c);
+                started = true;
+            }
+        }
+    }
+    if quote.is_some() {
+        return Err(anyhow!("unclosed quote in agent command: {command}"));
+    }
+    if started {
+        words.push(word);
+    }
+    if words.is_empty() {
+        return Err(anyhow!("empty agent command")).context("check the agents in config.yaml");
+    }
+    Ok(words)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commands_split_like_a_shell() {
+        assert_eq!(
+            shell_words("npx -y '@a/b c' \"d e\"").unwrap(),
+            vec!["npx", "-y", "@a/b c", "d e"]
+        );
+        assert!(shell_words("bad 'quote").is_err());
+    }
+
+    #[test]
+    fn text_is_held_until_a_paragraph_ends() {
+        let mut buffer = String::from("First line.\n\nSecond start");
+        assert_eq!(take_ready(&mut buffer).as_deref(), Some("First line.\n\n"));
+        assert_eq!(buffer, "Second start");
+        assert_eq!(take_ready(&mut buffer), None);
+    }
+}
