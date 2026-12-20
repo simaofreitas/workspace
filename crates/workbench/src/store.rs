@@ -2,7 +2,7 @@
 //! grow without migrations while it settles. Events have the key (thread, seq) and are appended in one transaction
 //! with the thread's seq, so a thread's events never have gaps.
 
-use crate::schema::{Artifact, Event, NewEvent, Session, Thread};
+use crate::schema::{Artifact, Event, NewEvent, PipelineWrite, Session, Thread};
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -54,6 +54,11 @@ impl Store {
                  seq INTEGER NOT NULL,
                  record TEXT NOT NULL,
                  PRIMARY KEY (thread, seq)
+             );
+             CREATE TABLE IF NOT EXISTS pipeline_writes (
+                 id TEXT PRIMARY KEY,
+                 item TEXT NOT NULL,
+                 record TEXT NOT NULL
              );",
         )?;
         Ok(Self { db: Mutex::new(db) })
@@ -169,6 +174,25 @@ impl Store {
         let mut stmt =
             db.prepare("SELECT record FROM artifacts WHERE thread = ?1 ORDER BY rowid")?;
         let rows = stmt.query_map([thread], |r| r.get::<_, String>(0))?;
+        rows.map(|json| Ok(serde_json::from_str(&json?)?)).collect()
+    }
+
+    pub fn put_pipeline_write(&self, write: &PipelineWrite) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO pipeline_writes (id, item, record) VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET record = excluded.record",
+            params![write.id, write.item, serde_json::to_string(write)?],
+        )?;
+        Ok(())
+    }
+
+    /// What the workbench wrote to the pipeline, newest first.
+    pub fn pipeline_writes(&self, limit: usize) -> Result<Vec<PipelineWrite>> {
+        let db = self.db.lock().unwrap();
+        let mut stmt =
+            db.prepare("SELECT record FROM pipeline_writes ORDER BY rowid DESC LIMIT ?1")?;
+        let rows = stmt.query_map([limit as i64], |r| r.get::<_, String>(0))?;
         rows.map(|json| Ok(serde_json::from_str(&json?)?)).collect()
     }
 

@@ -164,6 +164,34 @@ pub struct Artifact {
     pub created_at: DateTime<Utc>,
 }
 
+/// One change the workbench made in the product pipeline because the person asked for it. It is kept before the call
+/// goes out, so a write the daemon never heard back from still shows, as `sent`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PipelineWrite {
+    pub schema_version: u32,
+    pub id: String,
+    /// The item it was about, such as `notion:<page id>`.
+    pub item: String,
+    pub tool: String,
+    pub arguments: serde_json::Value,
+    pub by: String,
+    pub state: WriteState,
+    /// What the pipeline answered, or why it failed.
+    #[serde(default)]
+    pub answer: String,
+    pub at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteState {
+    Sent,
+    Done,
+    Failed,
+}
+
 /// Which coding agent fills a session, and who pays for it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Agent {

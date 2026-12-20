@@ -39,7 +39,7 @@ export async function loadToday(fetch: Fetch): Promise<Loaded> {
   return { today: parse(JSON.parse(body)), sample: false };
 }
 
-/** Records the person's decision. Where it lands (the Proposal's status, the pull request's review) is the core's job. */
+/** Sends the person's decision to the core, which writes it to the pipeline and keeps a record. */
 export async function decide(fetch: Fetch, item: Item, decision: Decision, note: string): Promise<void> {
   const { status, body } = await fetch(`${CORE}/today/decisions`, {
     method: "POST",
@@ -47,7 +47,15 @@ export async function decide(fetch: Fetch, item: Item, decision: Decision, note:
     body: JSON.stringify({ item: item.id, decision, note }),
   });
   if (status === 404) throw new Error("Not sent: the core can't record decisions yet");
-  if (status < 200 || status >= 300) throw new Error(`Not sent: the core answered ${status} ${body.slice(0, 200)}`);
+  if (status !== 200) throw new Error(`Not done: ${reason(body) ?? `the core answered ${status}`}`);
+}
+
+function reason(body: string): string | undefined {
+  try {
+    return JSON.parse(body).error;
+  } catch {
+    return undefined;
+  }
 }
 
 function parse(value: any): Today {

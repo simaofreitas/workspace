@@ -3,7 +3,8 @@
 //! store, then each new one live, so a client that reconnects misses nothing.
 
 use crate::daemon::{Daemon, Shipped, StartThread};
-use crate::schema::{Artifact, Event, Session, Thread};
+use crate::pipeline::Decision;
+use crate::schema::{Artifact, Event, PipelineWrite, Session, Thread};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
@@ -35,6 +36,8 @@ pub fn router(daemon: Arc<Daemon>) -> Router {
         .route("/gates/{id}", post(decide))
         .route("/pipeline", get(pipeline_status))
         .route("/pipeline/brief", get(pipeline_brief))
+        .route("/pipeline/writes", get(pipeline_writes))
+        .route("/today/decisions", post(decide_item))
         .with_state(daemon)
 }
 
@@ -259,4 +262,34 @@ async fn pipeline_brief(
         .await
         .map(Json)
         .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("{e:#}")))
+}
+
+async fn pipeline_writes(State(daemon): State<Arc<Daemon>>) -> Answer<Vec<PipelineWrite>> {
+    Ok(Json(daemon.store.pipeline_writes(200)?))
+}
+
+#[derive(Deserialize)]
+struct DecideItem {
+    item: String,
+    decision: Decision,
+    #[serde(default)]
+    note: String,
+}
+
+/// The person pressed Approve or Request changes. That press is the approval, so nothing asks again.
+async fn decide_item(
+    State(daemon): State<Arc<Daemon>>,
+    Json(body): Json<DecideItem>,
+) -> Answer<serde_json::Value> {
+    let done = daemon
+        .pipeline
+        .decide(
+            &daemon.store,
+            &daemon.config.owner,
+            &body.item,
+            body.decision,
+            &body.note,
+        )
+        .await?;
+    Ok(Json(serde_json::json!({ "done": done })))
 }

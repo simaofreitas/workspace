@@ -5,7 +5,8 @@
 //! `wb pipeline login` runs the sign-in and writes `pipeline.json` (owner-only) in the workbench home. From then on
 //! only the daemon refreshes it, since each refresh token works once.
 
-use crate::schema::{Origin, OriginKind};
+use crate::schema::{Origin, OriginKind, PipelineWrite, SCHEMA_VERSION, WriteState, new_id};
+use crate::store::Store;
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -327,8 +328,89 @@ impl Client {
         self.call_tool("get_work_brief", arguments).await
     }
 
-    /// Call one of the pipeline's tools as the signed-in person and return its JSON result.
-    pub async fn call_tool(&self, name: &str, arguments: Value) -> Result<Value> {
+    /// A Proposal's status as the pipeline has it now.
+    async fn proposal_status(&self, id: &str) -> Result<String> {
+        let mut arguments = json!({ "limit": 200 });
+        loop {
+            let page = self.call_tool("list_proposals", arguments.clone()).await?;
+            let found = page["proposals"]
+                .as_array()
+                .and_then(|all| all.iter().find(|p| p["id"] == id));
+            if let Some(proposal) = found {
+                return Ok(proposal["status"].as_str().unwrap_or("").to_string());
+            }
+            match page["next_cursor"].as_str() {
+                Some(cursor) => arguments["cursor"] = json!(cursor),
+                None => bail!("the pipeline has no Proposal {id}"),
+            }
+        }
+    }
+
+    /// Send the person's decision on an item to the pipeline, and return what it answered.
+    pub async fn decide(
+        &self,
+        store: &Store,
+        by: &str,
+        item: &str,
+        decision: Decision,
+        note: &str,
+    ) -> Result<String> {
+        let id = proposal_id(item)?;
+        let current = self.proposal_status(id).await?;
+        if !DECIDABLE.contains(&current.as_str()) {
+            bail!(
+                "this Proposal is in {current:?}; it can be decided here only in {}",
+                DECIDABLE.join(" or ")
+            );
+        }
+        let mut arguments = json!({ "proposal_id": id, "status": decision.proposal_status() });
+        if !note.trim().is_empty() {
+            arguments["reason"] = json!(note.trim());
+        }
+        self.write(store, by, item, "set_proposal_status", arguments)
+            .await
+    }
+
+    /// The only way to change something in the pipeline: every write is on record before it goes out.
+    async fn write(
+        &self,
+        store: &Store,
+        by: &str,
+        item: &str,
+        tool: &str,
+        arguments: Value,
+    ) -> Result<String> {
+        let mut record = PipelineWrite {
+            schema_version: SCHEMA_VERSION,
+            id: new_id("wrt"),
+            item: item.into(),
+            tool: tool.into(),
+            arguments: arguments.clone(),
+            by: by.into(),
+            state: WriteState::Sent,
+            answer: String::new(),
+            at: Utc::now(),
+            answered_at: None,
+        };
+        store.put_pipeline_write(&record)?;
+        let answer = self.call_tool(tool, arguments).await;
+        (record.state, record.answer) = match &answer {
+            Ok(value) => (
+                WriteState::Done,
+                value["done"]
+                    .as_str()
+                    .map_or_else(|| value.to_string(), str::to_string),
+            ),
+            Err(error) => (WriteState::Failed, format!("{error:#}")),
+        };
+        record.answered_at = Some(Utc::now());
+        store.put_pipeline_write(&record)?;
+        answer.map(|_| record.answer)
+    }
+
+    /// Call one of the pipeline's tools as the signed-in person and return its JSON result. Private, so that writes
+    /// can't go around `write`.
+    async fn call_tool(&self, name: &str, arguments: Value) -> Result<Value> {
         let message = json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -406,6 +488,37 @@ impl Client {
         credentials.save(&self.home)?;
         Ok(credentials.access_token)
     }
+}
+
+/// The Proposal statuses a decision is for: the ones the pipeline counts as being validated. Later ones are already
+/// at the betting table or being built, and a decision would move them back.
+const DECIDABLE: [&str; 2] = ["Artifact review", "Prototyping"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Decision {
+    Approve,
+    RequestChanges,
+}
+
+impl Decision {
+    /// From the pipeline's own `PROPOSAL_STATUSES`. `Aligned` sends it to the betting table; the bet is made there.
+    fn proposal_status(self) -> &'static str {
+        match self {
+            Self::Approve => "Aligned",
+            Self::RequestChanges => "Drafting",
+        }
+    }
+}
+
+fn proposal_id(item: &str) -> Result<&str> {
+    if item.starts_with("pr:") {
+        bail!("the pipeline has no way to record a decision on a pull request yet");
+    }
+    ["notion:", "proposal:"]
+        .iter()
+        .find_map(|prefix| item.strip_prefix(prefix))
+        .with_context(|| format!("{item} is not something to approve"))
 }
 
 /// The JSON a tools/call answered with: its structured content, else its text parsed as JSON.

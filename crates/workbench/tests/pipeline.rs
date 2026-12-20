@@ -31,6 +31,9 @@ struct Fake {
     refresh: Vec<String>,
     issued: u32,
     asked_for: Vec<Value>,
+    /// The one Proposal's status, on the second page of the list; None makes `set_proposal_status` refuse.
+    proposal: Option<String>,
+    moved: Vec<Value>,
 }
 
 type Shared = Arc<Mutex<Fake>>;
@@ -148,8 +151,41 @@ async fn mcp(
             .into_response();
     }
     assert_eq!(message["method"], "tools/call");
-    assert_eq!(message["params"]["name"], "get_work_brief");
     let arguments = message["params"]["arguments"].clone();
+    let answer = |text: Value, error: bool| {
+        Json(json!({
+            "jsonrpc": "2.0",
+            "id": message["id"],
+            "result": { "content": [{ "type": "text", "text": text.to_string() }], "isError": error },
+        }))
+        .into_response()
+    };
+    match message["params"]["name"].as_str().unwrap() {
+        "list_proposals" if arguments["cursor"] == "2" => {
+            let status = fake.proposal.clone().unwrap_or("Artifact review".into());
+            return answer(
+                json!({ "proposals": [{ "id": "p-1", "status": status }], "next_cursor": null }),
+                false,
+            );
+        }
+        "list_proposals" => {
+            return answer(
+                json!({ "proposals": [{ "id": "p-0", "status": "Shipped" }], "next_cursor": "2" }),
+                false,
+            );
+        }
+        "set_proposal_status" => {
+            fake.moved.push(arguments.clone());
+            if fake.proposal.is_none() {
+                return answer(json!("You can't do that from your account."), true);
+            }
+            let status = arguments["status"].as_str().unwrap().to_string();
+            let done = format!("Moved to {status}.");
+            fake.proposal = Some(status);
+            return answer(json!({ "done": done }), false);
+        }
+        name => assert_eq!(name, "get_work_brief"),
+    }
     fake.asked_for.push(arguments.clone());
     let brief = json!({
         "item": { "kind": "issue", "value": arguments["item"] },
@@ -364,4 +400,111 @@ async fn a_thread_started_from_an_issue_gets_its_brief() {
     let written =
         std::fs::read_to_string(Path::new(&tree.path).join("fake-work-agent.txt")).unwrap();
     assert_eq!(written.trim(), "Pick up sol-5640: do what its brief asks.");
+}
+
+async fn daemon_signed_in_to(base: &str, home: &Path) -> String {
+    Credentials {
+        url: base.into(),
+        client_id: "mcp_client_1".into(),
+        access_token: "mcp_at_0".into(),
+        refresh_token: "mcp_rt_0".into(),
+        expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+    }
+    .save(home)
+    .unwrap();
+    std::fs::write(
+        home.join("config.yaml"),
+        format!("pipeline:\n  url: {base}\n"),
+    )
+    .unwrap();
+    let config = Config::load_from(home.into()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let daemon = Daemon::new(config.clone(), Store::open(&config.db_path()).unwrap());
+    let router = workbench::api::router(daemon);
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    url
+}
+
+async fn decide(url: &str, item: &str, decision: &str, note: &str) -> (u16, Value) {
+    let response = reqwest::Client::new()
+        .post(format!("{url}/today/decisions"))
+        .json(&json!({ "item": item, "decision": decision, "note": note }))
+        .send()
+        .await
+        .unwrap();
+    (response.status().as_u16(), response.json().await.unwrap())
+}
+
+async fn writes(url: &str) -> Vec<Value> {
+    let response = reqwest::get(format!("{url}/pipeline/writes"))
+        .await
+        .unwrap();
+    response.json().await.unwrap()
+}
+
+#[tokio::test]
+async fn a_decision_moves_a_proposal_once_and_is_kept() {
+    let (base, fake) = fake_pipeline().await;
+    let home = tempfile::tempdir().unwrap();
+    let url = daemon_signed_in_to(&base, home.path()).await;
+    {
+        let mut fake = fake.lock().unwrap();
+        fake.access.push("mcp_at_0".into());
+        fake.proposal = Some("Artifact review".into());
+    }
+
+    let (status, body) = decide(&url, "notion:p-1", "approve", "").await;
+    assert_eq!((status, &body["done"]), (200, &json!("Moved to Aligned.")));
+
+    // Now at the betting table: a second press must not move it, or write anything.
+    let (status, body) = decide(&url, "notion:p-1", "request_changes", "Too big").await;
+    assert_eq!(status, 400);
+    assert!(
+        body["error"].as_str().unwrap().contains("Aligned"),
+        "{body}"
+    );
+
+    fake.lock().unwrap().proposal = Some("Prototyping".into());
+    let (status, _) = decide(&url, "proposal:p-1", "request_changes", " Too big ").await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        fake.lock().unwrap().moved,
+        vec![
+            json!({ "proposal_id": "p-1", "status": "Aligned" }),
+            json!({ "proposal_id": "p-1", "status": "Drafting", "reason": "Too big" }),
+        ]
+    );
+    let kept = writes(&url).await;
+    assert_eq!(kept.len(), 2);
+    assert_eq!(kept[0]["item"], "proposal:p-1");
+    assert_eq!(kept[0]["state"], "done");
+    assert_eq!(kept[0]["answer"], "Moved to Drafting.");
+    assert_eq!(kept[0]["arguments"]["reason"], "Too big");
+}
+
+#[tokio::test]
+async fn a_refused_decision_is_kept_and_one_with_nowhere_to_go_sends_nothing() {
+    let (base, fake) = fake_pipeline().await;
+    let home = tempfile::tempdir().unwrap();
+    let url = daemon_signed_in_to(&base, home.path()).await;
+    fake.lock().unwrap().access.push("mcp_at_0".into());
+
+    for (item, says) in [
+        ("pr:Solea-AI/solea#12", "pull request"),
+        ("linear:SOL-1", "not something to approve"),
+        ("notion:p-9", "no Proposal p-9"),
+    ] {
+        let (status, body) = decide(&url, item, "approve", "").await;
+        assert_eq!(status, 400);
+        assert!(body["error"].as_str().unwrap().contains(says), "{body}");
+    }
+    assert!(writes(&url).await.is_empty());
+
+    let (status, _) = decide(&url, "notion:p-1", "approve", "").await;
+    assert_eq!(status, 400);
+    let kept = writes(&url).await;
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0]["state"], "failed");
+    assert!(kept[0]["answer"].as_str().unwrap().contains("your account"));
 }
