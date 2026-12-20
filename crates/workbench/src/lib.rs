@@ -7,6 +7,7 @@ pub mod client;
 pub mod config;
 pub mod daemon;
 pub mod engine;
+pub mod launchd;
 pub mod mcp;
 pub mod pipeline;
 pub mod runner;
@@ -27,8 +28,27 @@ pub async fn serve(config: config::Config) -> anyhow::Result<()> {
             "marked {stopped} threads stopped: their sessions ended with the last daemon"
         );
     }
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let listener = bind(addr).await?;
     tracing::info!("workbench daemon on http://{addr}");
     axum::serve(listener, api::router(Arc::clone(&daemon))).await?;
     Ok(())
+}
+
+/// Bind the daemon's port. Run by launchd, wait while another daemon (one `wb` started in the background, say) still
+/// has it, instead of exiting and being started again every few seconds.
+async fn bind(addr: std::net::SocketAddr) -> anyhow::Result<tokio::net::TcpListener> {
+    let launchd = std::env::var_os(launchd::ENV_MARKER).is_some();
+    let mut warned = false;
+    loop {
+        match tokio::net::TcpListener::bind(addr).await {
+            Err(error) if launchd && error.kind() == std::io::ErrorKind::AddrInUse => {
+                if !warned {
+                    tracing::info!("another daemon has {addr}; taking over when it stops");
+                    warned = true;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+            result => return Ok(result?),
+        }
+    }
 }

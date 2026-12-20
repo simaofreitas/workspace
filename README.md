@@ -87,6 +87,7 @@ wb ship thr_b                        # stacked on thr_a's PR, with gh stack link
 | `wb stop <thread>` | Stop the thread's agents and the stages after them |
 | `wb pipeline login` | Sign in to the product pipeline in the browser (`--no-browser` prints the address); also `status`, `logout`, and `brief [item]` |
 | `wb daemon` | Run the daemon in the foreground (other commands start it in the background when needed) |
+| `wb daemon install` | macOS: start the daemon when you log in, and again if it stops (a launchd agent); `wb daemon uninstall` undoes it |
 
 Worktrees live under `~/.workbench/worktrees/<thread>/<stage>-<role>`: inspect them, run them, or open them in Zed.
 
@@ -192,7 +193,7 @@ Any agent that speaks the [Agent Client Protocol](https://agentclientprotocol.co
 
 ## How it works
 
-- **Daemon.** `wb` talks to a daemon on `127.0.0.1:7317`, which it starts in the background on first use (logs in `~/.workbench/daemon.log`). The daemon owns the agent processes, so they keep running when you close the terminal, but not when the daemon stops: threads left running are marked stopped when it starts again.
+- **Daemon.** `wb` talks to a daemon on `127.0.0.1:7317`, which it starts in the background on first use (logs in `~/.workbench/daemon.log`). `wb daemon install` instead has launchd run it at login and restart it if it stops: the agent is `~/Library/LaunchAgents/ai.solea.workbench.daemon.plist`, runs the `wb` that installed it with that shell's `PATH` and `WB_HOME`, and logs to the same file. Run by launchd, a daemon that finds the port taken waits for it rather than exiting. The daemon owns the agent processes, so they keep running when you close the terminal, but not when the daemon stops: threads left running are marked stopped when it starts again.
 - **Agents over ACP.** Each session starts its agent with the [`agent-client-protocol`](https://crates.io/crates/agent-client-protocol) crate, in its worktree, with `ANTHROPIC_API_KEY` removed so Claude Code uses your plan. Streamed text, tool calls and plans become events; permission requests become questions you answer.
 - **Stages and branches.** A thread has a branch, `wb/<thread>`. Each stage's agents get worktrees cut from it on their own branches; when the stage ends, what they left uncommitted is committed and their branches are merged into the thread branch, so the next stage starts from it. A conflict between parallel agents fails the stage.
 - **Artifacts over MCP.** Each agent gets an MCP server called `workbench` (`wb mcp`, started by the agent) with `publish_artifact`, `list_artifacts` and `read_artifact`. Blind roles can't read each other's until a later stage. The next stage's prompt lists what it can read.
