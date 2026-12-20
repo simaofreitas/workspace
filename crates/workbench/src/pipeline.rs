@@ -5,6 +5,8 @@
 //! `wb pipeline login` runs the sign-in and writes `pipeline.json` (owner-only) in the workbench home. From then on
 //! only the daemon refreshes it, since each refresh token works once.
 
+pub mod today;
+
 use crate::schema::{Origin, OriginKind, PipelineWrite, SCHEMA_VERSION, WriteState, new_id};
 use crate::store::Store;
 use anyhow::{Context, Result, bail};

@@ -38,6 +38,7 @@ pub fn router(daemon: Arc<Daemon>) -> Router {
         .route("/pipeline/brief", get(pipeline_brief))
         .route("/pipeline/writes", get(pipeline_writes))
         .route("/today/decisions", post(decide_item))
+        .route("/today", get(today))
         .with_state(daemon)
 }
 
@@ -292,4 +293,16 @@ async fn decide_item(
         )
         .await?;
     Ok(Json(serde_json::json!({ "done": done })))
+}
+
+/// What waits on the person, what runs and what is new, read live from the pipeline. Read-only. A source that can't
+/// be read is named in `problems`; only when none can (not signed in, say) does it answer 502.
+async fn today(State(daemon): State<Arc<Daemon>>) -> Answer<crate::pipeline::today::Today> {
+    let threads = daemon.store.list_threads(200)?;
+    daemon
+        .pipeline
+        .today(&threads)
+        .await
+        .map(Json)
+        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("{e:#}")))
 }

@@ -1,0 +1,315 @@
+//! `GET /today` against a stand-in pipeline MCP server that answers the four read tools the way the real one does.
+
+use axum::extract::State;
+use axum::routing::post;
+use axum::{Json, Router};
+use serde_json::{Value, json};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use workbench::config::Config;
+use workbench::daemon::Daemon;
+use workbench::pipeline::Credentials;
+use workbench::store::Store;
+
+#[derive(Default)]
+struct Fake {
+    called: Vec<String>,
+    /// Tools that answer with an error, as list_changes does for someone without a GitHub login on Reviews.
+    refuse: Vec<&'static str>,
+}
+
+type Shared = Arc<Mutex<Fake>>;
+
+async fn fake_pipeline(refuse: Vec<&'static str>) -> (String, Shared) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let fake = Arc::new(Mutex::new(Fake {
+        refuse,
+        ..Fake::default()
+    }));
+    let router = Router::new()
+        .route("/mcp", post(mcp))
+        .with_state(fake.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (base, fake)
+}
+
+async fn mcp(State(fake): State<Shared>, Json(message): Json<Value>) -> Json<Value> {
+    let name = message["params"]["name"].as_str().unwrap().to_string();
+    let arguments = &message["params"]["arguments"];
+    let mut fake = fake.lock().unwrap();
+    fake.called.push(name.clone());
+    let reply = |result: Value, error: bool| {
+        Json(json!({
+            "jsonrpc": "2.0", "id": message["id"],
+            "result": { "content": [{ "type": "text", "text": result.to_string() }], "isError": error },
+        }))
+    };
+    if fake.refuse.contains(&name.as_str()) {
+        return reply(json!("The pipeline doesn't know your GitHub login."), true);
+    }
+    match name.as_str() {
+        "get_work_brief" => {
+            assert_eq!(arguments, &json!({}), "no item lists the person's issues");
+            reply(
+                json!({
+                    "assigned": [
+                        { "identifier": "SOL-5640", "ref": "linear:SOL-5640", "title": "Fix the sort order",
+                          "state": "In Progress", "state_type": "started", "url": "https://linear.app/x/SOL-5640",
+                          "branch": "simao/sol-5640-sort", "priority": "High", "cycle": "Cycle 12",
+                          "pull_requests": ["solea#1300"],
+                          "opportunity": { "ref": "notion:o1", "name": "Urgent problems get buried", "customers": 3, "evidence": 7 },
+                          "proposal": null,
+                          "open_questions": [{ "id": "q1", "ref": "notion:q1", "question": "Severity or age?", "blocking": true }],
+                          "designs": [] },
+                        { "identifier": "SOL-5700", "ref": "linear:SOL-5700", "title": "Bulk reschedule API",
+                          "state": "Todo", "state_type": "unstarted", "branch": "simao/sol-5700",
+                          "pull_requests": [], "opportunity": null, "proposal": null, "open_questions": [], "designs": [] },
+                        { "identifier": "SOL-5701", "ref": "linear:SOL-5701", "title": "Started in the workbench",
+                          "state": "Todo", "state_type": "unstarted", "pull_requests": [], "opportunity": null,
+                          "proposal": null, "open_questions": [], "designs": [] },
+                        { "identifier": "SOL-5500", "ref": "linear:SOL-5500", "title": "Shipped last week",
+                          "state": "Done", "state_type": "completed", "completed_at": "2026-12-18T10:00:00Z",
+                          "pull_requests": [], "opportunity": null, "proposal": null, "open_questions": [], "designs": [] },
+                    ],
+                    "steps": "…",
+                }),
+                false,
+            )
+        }
+        "list_changes" => {
+            assert_eq!(arguments["waiting_on_me"], true);
+            reply(
+                json!({
+                    "changes": [{
+                        "change": "SOL-5600", "ref": "change:SOL-5600", "title": "Keep the route order",
+                        "linear": "SOL-5600", "draft": false, "updated": "2026-12-19T20:15:00Z",
+                        "pull_requests": ["solea#1256", "web#88"], "requested_reviewers": ["simaofreitas"],
+                        "merge": { "solea#1256": { "status": "Checks failing", "blockers": ["lint"] } },
+                        "brief": { "author": "solea-bot", "stale": true },
+                        "why": "Yours is the last review it waits on", "minutes": 6.4, "yours": ["solea#1256"],
+                    }],
+                    "total": 1, "next_cursor": null,
+                }),
+                false,
+            )
+        }
+        "list_proposals" => {
+            assert_eq!(arguments["status"], "Artifact review");
+            reply(
+                json!({
+                    "proposals": [
+                        { "id": "p1", "ref": "notion:p1", "name": "Bulk reschedule for weather days",
+                          "status": "Artifact review", "area": "Scheduling", "size": "Small batch",
+                          "designs": "https://x/designs/1", "created": "2026-12-18T16:30:00Z", "url": "https://notion.so/p1" },
+                    ],
+                    "total": 1, "next_cursor": null,
+                }),
+                false,
+            )
+        }
+        "list_signals" => {
+            assert_eq!(arguments["triage"], "Needs human");
+            reply(
+                json!({
+                    "signals": [{ "id": "s1", "ref": "notion:s1", "summary": "TimeoutError in optimize_route",
+                                  "quote": "Routes with 40 stops never load", "source": "Sentry", "speaker_role": "",
+                                  "company": "Acme Pest", "type": "Bug", "url": "https://notion.so/s1",
+                                  "created": "2026-12-19T21:50:00Z", "said_at": "" }],
+                    "next_cursor": null,
+                }),
+                false,
+            )
+        }
+        other => panic!("/today called {other}, which it shouldn't"),
+    }
+}
+
+async fn daemon_for(base: &str, home: &Path, signed_in: bool) -> (String, Arc<Daemon>) {
+    if signed_in {
+        Credentials {
+            url: base.into(),
+            client_id: "mcp_client_1".into(),
+            access_token: "mcp_at_0".into(),
+            refresh_token: "mcp_rt_0".into(),
+            expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+        }
+        .save(home)
+        .unwrap();
+    }
+    std::fs::write(
+        home.join("config.yaml"),
+        format!("pipeline:\n  url: {base}\n"),
+    )
+    .unwrap();
+    let config = Config::load_from(home.into()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let daemon = Daemon::new(config.clone(), Store::open(&config.db_path()).unwrap());
+    let router = workbench::api::router(daemon.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (url, daemon)
+}
+
+async fn today(url: &str) -> (u16, Value) {
+    let response = reqwest::get(format!("{url}/today")).await.unwrap();
+    (response.status().as_u16(), response.json().await.unwrap())
+}
+
+/// What the Super extension's `parse` checks before it shows an item.
+fn the_extension_can_show(today: &Value) {
+    assert!(today["generated_at"].is_string());
+    for item in today["items"].as_array().expect("items") {
+        for key in ["id", "kind", "title", "source", "updated_at", "detail"] {
+            assert!(item[key].is_string(), "{key} of {item}");
+        }
+        assert!(["waiting", "running", "new"].contains(&item["group"].as_str().unwrap()));
+        assert!(item["url"].is_string() || item["url"].is_null());
+    }
+}
+
+fn ids(today: &Value, group: &str) -> Vec<String> {
+    today["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["group"] == group)
+        .map(|i| i["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn today_groups_live_items_in_the_extensions_shape() {
+    let (base, fake) = fake_pipeline(vec![]).await;
+    let home = tempfile::tempdir().unwrap();
+    let (url, daemon) = daemon_for(&base, home.path(), true).await;
+    // A thread already on SOL-5701 makes it running though Linear still says Todo.
+    put_thread(&daemon, "linear:SOL-5701");
+
+    let (status, body) = today(&url).await;
+    assert_eq!(status, 200, "{body}");
+    the_extension_can_show(&body);
+    assert_eq!(ids(&body, "waiting"), ["change:SOL-5600", "notion:p1"]);
+    assert_eq!(
+        ids(&body, "running"),
+        ["linear:SOL-5640", "linear:SOL-5701"]
+    );
+    assert_eq!(ids(&body, "new"), ["linear:SOL-5700", "notion:s1"]);
+    assert_eq!(body["problems"], json!([]));
+
+    let items = body["items"].as_array().unwrap();
+    let review = &items[0];
+    assert_eq!(review["kind"], "pull_request");
+    assert_eq!(review["title"], "Review: Keep the route order");
+    assert_eq!(review["source"], "solea#1256");
+    assert_eq!(review["url"], format!("{base}/reviews/change?key=SOL-5600"));
+    let detail = review["detail"].as_str().unwrap();
+    assert!(detail.starts_with("**Yours is the last review it waits on.** About 6 min to read."));
+    assert!(detail.contains("- `solea#1256`: Checks failing (yours to review)\n  - lint"));
+    assert!(detail.contains("before the newest commits"));
+
+    let decide = &items[1];
+    assert_eq!(decide["kind"], "proposal");
+    assert_eq!(decide["title"], "Decide: Bulk reschedule for weather days");
+    assert!(
+        decide["detail"]
+            .as_str()
+            .unwrap()
+            .contains("[Designs](https://x/designs/1)")
+    );
+
+    let started = &items[2];
+    assert_eq!(started["branch"], "simao/sol-5640-sort");
+    let detail = started["detail"].as_str().unwrap();
+    assert!(detail.starts_with("**In Progress**, High priority, in Cycle 12."));
+    assert!(detail.contains("Urgent problems get buried: 7 Signals from 3 customers."));
+    assert!(detail.contains("- Severity or age? (blocking)"));
+    assert!(
+        items[3]["thread"].is_string(),
+        "the thread on SOL-5701 is named"
+    );
+
+    let signal = &items[5];
+    assert_eq!(signal["kind"], "signal");
+    assert_eq!(signal["source"], "Sentry");
+    assert!(
+        signal["detail"]
+            .as_str()
+            .unwrap()
+            .contains("> Routes with 40 stops never load\n\n— Acme Pest")
+    );
+
+    let mut called = fake.lock().unwrap().called.clone();
+    called.sort();
+    assert_eq!(
+        called,
+        [
+            "get_work_brief",
+            "list_changes",
+            "list_proposals",
+            "list_signals"
+        ],
+        "only the four read tools"
+    );
+}
+
+#[tokio::test]
+async fn a_source_that_fails_is_named_and_the_rest_still_show() {
+    let (base, _fake) = fake_pipeline(vec!["list_changes"]).await;
+    let home = tempfile::tempdir().unwrap();
+    let (url, _daemon) = daemon_for(&base, home.path(), true).await;
+    let (status, body) = today(&url).await;
+    assert_eq!(status, 200, "{body}");
+    the_extension_can_show(&body);
+    assert_eq!(ids(&body, "waiting"), ["notion:p1"]);
+    let problems = body["problems"].as_array().unwrap();
+    assert_eq!(problems.len(), 1);
+    assert!(problems[0].as_str().unwrap().starts_with("Reviews: "));
+}
+
+#[tokio::test]
+async fn without_a_sign_in_today_says_how_to_sign_in() {
+    let (base, fake) = fake_pipeline(vec![]).await;
+    let home = tempfile::tempdir().unwrap();
+    let (url, _daemon) = daemon_for(&base, home.path(), false).await;
+    let (status, body) = today(&url).await;
+    assert_eq!(status, 502);
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("wb pipeline login")
+    );
+    assert!(fake.lock().unwrap().called.is_empty());
+}
+
+fn put_thread(daemon: &Daemon, reference: &str) {
+    use workbench::schema::{Origin, OriginKind, SCHEMA_VERSION, Thread, ThreadStatus};
+    let now = chrono::Utc::now();
+    daemon
+        .store
+        .put_thread(&Thread {
+            schema_version: SCHEMA_VERSION,
+            id: "thr_today0000001".into(),
+            kind: "task".into(),
+            title: "SOL-5701".into(),
+            owner: "simao".into(),
+            origin: Origin {
+                kind: OriginKind::Linear,
+                reference: reference.into(),
+                url: None,
+            },
+            status: ThreadStatus::Running,
+            repo: None,
+            branch: Some("wb/thr_today0000001".into()),
+            base_sha: None,
+            base_ref: None,
+            stages: vec![],
+            sessions: vec![],
+            watches: vec![reference.into()],
+            seq: 0,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+}

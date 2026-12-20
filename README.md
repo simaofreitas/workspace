@@ -55,6 +55,8 @@ The daemon reads the work's brief from the pipeline's MCP server (`get_work_brie
 
 `wb pipeline brief SOL-5640` prints a brief as the agents get it (`--json` for the raw result); `wb pipeline brief` alone lists your open issues. `wb pipeline status` and `wb pipeline logout` do what they say; logging out forgets the sign-in on this machine, and disconnecting it on the pipeline's Tokens page ends it there.
 
+`GET /today` on the daemon is what waits on you, read live from the pipeline as you: changes waiting on your review and Proposals in artifact review (Waiting on you), your started issues and any issue a thread is on (Running), your unstarted issues and Signals that need a human (New). It only reads. A source it can't read is named in `problems` and the rest still show.
+
 The sign-in is OAuth with PKCE against the pipeline's own server: the workbench registers itself, catches the browser's redirect on a loopback port, and keeps the tokens in `~/.workbench/pipeline.json`, readable only by you. Only the daemon refreshes them (each refresh token works once), and agents never see them.
 
 ### Stacks
