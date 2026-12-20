@@ -35,6 +35,16 @@ async fn fake_pipeline(refuse: Vec<&'static str>) -> (String, Shared) {
 }
 
 async fn mcp(State(fake): State<Shared>, Json(message): Json<Value>) -> Json<Value> {
+    if message["method"] == "tools/list" {
+        let tool = |name: &str, read: bool| json!({ "name": name, "annotations": { "readOnlyHint": read } });
+        // Two pages, as a server with many tools sends them.
+        let page = if message["params"]["cursor"] == "2" {
+            json!({ "tools": [tool("publish_artifact", false)] })
+        } else {
+            json!({ "tools": [tool("get_work_brief", true), tool("list_proposals", true)], "nextCursor": "2" })
+        };
+        return Json(json!({ "jsonrpc": "2.0", "id": message["id"], "result": page }));
+    }
     let name = message["params"]["name"].as_str().unwrap().to_string();
     let arguments = &message["params"]["arguments"];
     let mut fake = fake.lock().unwrap();
@@ -121,7 +131,11 @@ async fn mcp(State(fake): State<Shared>, Json(message): Json<Value>) -> Json<Val
                 false,
             )
         }
-        other => panic!("/today called {other}, which it shouldn't"),
+        "publish_artifact" => reply(
+            json!({ "done": "Published simao:bulk-reschedule v2." }),
+            false,
+        ),
+        other => panic!("the daemon called {other}, which it shouldn't"),
     }
 }
 
@@ -312,4 +326,163 @@ fn put_thread(daemon: &Daemon, reference: &str) {
             updated_at: now,
         })
         .unwrap();
+}
+
+async fn send(url: &str, path: &str, body: Value) -> (u16, Value) {
+    let response = reqwest::Client::new()
+        .post(format!("{url}{path}"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    (response.status().as_u16(), response.json().await.unwrap())
+}
+
+fn sent(fake: &Shared, tool: &str) -> usize {
+    fake.lock()
+        .unwrap()
+        .called
+        .iter()
+        .filter(|c| *c == tool)
+        .count()
+}
+
+#[tokio::test]
+async fn an_agents_write_waits_in_today_until_the_person_approves_it() {
+    let (base, fake) = fake_pipeline(vec![]).await;
+    let home = tempfile::tempdir().unwrap();
+    let (url, _daemon) = daemon_for(&base, home.path(), true).await;
+    let publish = json!({ "name": "bulk-reschedule", "body": "# v2" });
+
+    let (status, asked) = send(
+        &url,
+        "/pipeline/proposed",
+        json!({ "from": "super:chat-1", "tool": "publish_artifact", "arguments": publish, "why": "Refined the pitch" }),
+    )
+    .await;
+    assert_eq!(status, 200, "{asked}");
+    assert_eq!(asked["state"], "pending");
+    assert_eq!(
+        sent(&fake, "publish_artifact"),
+        0,
+        "nothing goes out before the person says so"
+    );
+
+    let (_, body) = today(&url).await;
+    the_extension_can_show(&body);
+    let first = &body["items"][0];
+    let item = format!("write:{}", asked["id"].as_str().unwrap());
+    assert_eq!(first["id"], item.as_str());
+    assert_eq!(first["group"], "waiting");
+    assert_eq!(first["kind"], "pipeline_write");
+    assert_eq!(first["source"], "super:chat-1");
+    let detail = first["detail"].as_str().unwrap();
+    assert!(detail.contains("Refined the pitch") && detail.contains("\"bulk-reschedule\""));
+
+    let (status, done) = send(
+        &url,
+        "/today/decisions",
+        json!({ "item": item, "decision": "approve" }),
+    )
+    .await;
+    assert_eq!(status, 200, "{done}");
+    assert_eq!(done["done"], "Published simao:bulk-reschedule v2.");
+    assert_eq!(sent(&fake, "publish_artifact"), 1);
+    let (status, again) = send(
+        &url,
+        "/today/decisions",
+        json!({ "item": item, "decision": "approve" }),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert!(again["error"].as_str().unwrap().contains("already done"));
+    assert_eq!(
+        sent(&fake, "publish_artifact"),
+        1,
+        "a second press sends nothing"
+    );
+
+    let record: Value = reqwest::get(format!(
+        "{url}/pipeline/writes/{}",
+        asked["id"].as_str().unwrap()
+    ))
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(record["state"], "done");
+    assert_eq!(record["asked_by"], "super:chat-1");
+    let (_, body) = today(&url).await;
+    assert_ne!(
+        body["items"][0]["kind"], "pipeline_write",
+        "it left Today once decided"
+    );
+}
+
+#[tokio::test]
+async fn a_denied_write_is_never_sent_and_keeps_the_note() {
+    let (base, fake) = fake_pipeline(vec![]).await;
+    let home = tempfile::tempdir().unwrap();
+    let (url, _daemon) = daemon_for(&base, home.path(), true).await;
+    let (_, asked) = send(
+        &url,
+        "/pipeline/proposed",
+        json!({ "from": "super:chat-1", "tool": "publish_artifact", "arguments": {}, "why": "" }),
+    )
+    .await;
+    let item = format!("write:{}", asked["id"].as_str().unwrap());
+    let (status, done) = send(
+        &url,
+        "/today/decisions",
+        json!({ "item": item, "decision": "request_changes", "note": "Keep the old title" }),
+    )
+    .await;
+    assert_eq!(status, 200, "{done}");
+    assert_eq!(done["done"], "Not sent: Keep the old title");
+    assert_eq!(sent(&fake, "publish_artifact"), 0);
+}
+
+#[tokio::test]
+async fn reads_run_at_once_and_each_tool_must_be_what_it_says() {
+    let (base, _fake) = fake_pipeline(vec![]).await;
+    let home = tempfile::tempdir().unwrap();
+    let (url, _daemon) = daemon_for(&base, home.path(), true).await;
+    let (status, brief) = send(&url, "/pipeline/read", json!({ "tool": "get_work_brief" })).await;
+    assert_eq!(status, 200);
+    assert!(brief["assigned"].is_array());
+    let (status, refused) = send(
+        &url,
+        "/pipeline/read",
+        json!({ "tool": "publish_artifact", "arguments": {} }),
+    )
+    .await;
+    assert_eq!(status, 502);
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap()
+            .contains("pipeline_write")
+    );
+    let (status, refused) = send(
+        &url,
+        "/pipeline/proposed",
+        json!({ "from": "x", "tool": "list_proposals", "arguments": {} }),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert!(refused["error"].as_str().unwrap().contains("only reads"));
+    let (status, refused) = send(
+        &url,
+        "/pipeline/proposed",
+        json!({ "from": "x", "tool": "delete_everything", "arguments": {} }),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap()
+            .contains("no tool called delete_everything")
+    );
 }

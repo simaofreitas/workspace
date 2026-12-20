@@ -3,7 +3,7 @@
 //! store, then each new one live, so a client that reconnects misses nothing.
 
 use crate::daemon::{Daemon, Shipped, StartThread};
-use crate::pipeline::Decision;
+use crate::pipeline::{Decision, proposed};
 use crate::schema::{Artifact, Event, PipelineWrite, Session, Thread};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -37,6 +37,9 @@ pub fn router(daemon: Arc<Daemon>) -> Router {
         .route("/pipeline", get(pipeline_status))
         .route("/pipeline/brief", get(pipeline_brief))
         .route("/pipeline/writes", get(pipeline_writes))
+        .route("/pipeline/writes/{id}", get(pipeline_write))
+        .route("/pipeline/read", post(pipeline_read))
+        .route("/pipeline/proposed", post(propose_write))
         .route("/today/decisions", post(decide_item))
         .route("/today", get(today))
         .with_state(daemon)
@@ -291,18 +294,117 @@ async fn decide_item(
             body.decision,
             &body.note,
         )
-        .await?;
-    Ok(Json(serde_json::json!({ "done": done })))
+        .await;
+    if let Some(id) = body.item.strip_prefix(proposed::PREFIX) {
+        tell_the_agent(&daemon, id);
+    }
+    Ok(Json(serde_json::json!({ "done": done? })))
 }
 
 /// What waits on the person, what runs and what is new, read live from the pipeline. Read-only. A source that can't
 /// be read is named in `problems`; only when none can (not signed in, say) does it answer 502.
 async fn today(State(daemon): State<Arc<Daemon>>) -> Answer<crate::pipeline::today::Today> {
     let threads = daemon.store.list_threads(200)?;
+    // Writes agents asked for come from the store, so they show even when the pipeline can't be read.
+    let writes = proposed::waiting(&daemon.store, &threads)?;
+    let mut today = match daemon.pipeline.today(&threads).await {
+        Ok(today) => today,
+        Err(error) if !writes.is_empty() => crate::pipeline::today::Today {
+            generated_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            items: Vec::new(),
+            problems: vec![format!("{error:#}")],
+        },
+        Err(error) => return Err(ApiError(StatusCode::BAD_GATEWAY, format!("{error:#}"))),
+    };
+    today.items.splice(0..0, writes);
+    Ok(Json(today))
+}
+
+async fn pipeline_write(
+    State(daemon): State<Arc<Daemon>>,
+    Path(id): Path<String>,
+) -> Answer<PipelineWrite> {
+    let found = daemon.store.get_pipeline_write(&id)?;
+    found
+        .map(Json)
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no write {id}")))
+}
+
+#[derive(Deserialize)]
+struct PipelineCall {
+    tool: String,
+    #[serde(default = "no_arguments")]
+    arguments: serde_json::Value,
+}
+
+fn no_arguments() -> serde_json::Value {
+    serde_json::json!({})
+}
+
+/// An agent reads the pipeline as the person. Only tools the pipeline marks read-only run here.
+async fn pipeline_read(
+    State(daemon): State<Arc<Daemon>>,
+    Json(body): Json<PipelineCall>,
+) -> Answer<serde_json::Value> {
     daemon
         .pipeline
-        .today(&threads)
+        .read(&body.tool, body.arguments)
         .await
         .map(Json)
         .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("{e:#}")))
+}
+
+#[derive(Deserialize)]
+struct Propose {
+    /// The asking agent's workbench session, or a label such as `super:<chat>` for one outside the workbench.
+    from: String,
+    tool: String,
+    #[serde(default = "no_arguments")]
+    arguments: serde_json::Value,
+    #[serde(default)]
+    why: String,
+}
+
+/// An agent asks to change the pipeline. It is kept, waiting on the person in Today; nothing goes out.
+async fn propose_write(
+    State(daemon): State<Arc<Daemon>>,
+    Json(body): Json<Propose>,
+) -> Answer<PipelineWrite> {
+    let thread = daemon.store.get_session(&body.from)?.map(|s| s.thread);
+    let asked = proposed::Asked {
+        owner: &daemon.config.owner,
+        by: &body.from,
+        thread: thread.as_deref(),
+        why: &body.why,
+    };
+    let record = daemon
+        .pipeline
+        .propose(&daemon.store, asked, &body.tool, body.arguments)
+        .await?;
+    Ok(Json(record))
+}
+
+/// Tell the workbench agent that asked for a write what the person decided, when it is still running.
+fn tell_the_agent(daemon: &Daemon, id: &str) {
+    let Ok(Some(write)) = daemon.store.get_pipeline_write(id) else {
+        return;
+    };
+    let Some(thread) = write.thread.as_deref() else {
+        return;
+    };
+    let role = daemon
+        .store
+        .get_session(&write.asked_by)
+        .ok()
+        .flatten()
+        .map(|s| s.role);
+    let outcome = serde_json::to_value(write.state).unwrap_or_default();
+    let text = format!(
+        "Your pipeline write {} ({}) is {}: {}",
+        write.id,
+        write.tool,
+        outcome.as_str().unwrap_or("decided"),
+        write.answer
+    );
+    let _ = daemon.say(thread, role.as_deref(), &text);
 }

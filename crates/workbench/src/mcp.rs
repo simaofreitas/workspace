@@ -1,5 +1,8 @@
 //! `wb mcp`: the MCP server each agent gets as `workbench`, over stdio. Its tools publish and read the thread's
-//! artifacts through the daemon's API, as the session the daemon started it for, so blind sessions stay blind.
+//! artifacts through the daemon's API, as the session the daemon started it for, so blind sessions stay blind. Its
+//! pipeline tools reach the product pipeline through the daemon too: reads run at once, and a write waits for the
+//! person to approve it in Today. An agent outside the workbench, such as one in Super, can run `wb mcp` with a label
+//! like `--session super:<chat>` for the pipeline tools alone.
 
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -28,7 +31,7 @@ pub async fn serve(url: &str, session: &str) -> Result<()> {
                 "protocolVersion": message["params"]["protocolVersion"].as_str().unwrap_or(PROTOCOL),
                 "capabilities": { "tools": {} },
                 "serverInfo": { "name": "workbench", "version": env!("CARGO_PKG_VERSION") },
-                "instructions": "Publish what you produce for the other agents on this thread (a plan, findings, a review, a note) with publish_artifact, and read theirs with list_artifacts and read_artifact. Don't pass work through files or chat.",
+                "instructions": "Publish what you produce for the other agents on this thread (a plan, findings, a review, a note) with publish_artifact, and read theirs with list_artifacts and read_artifact. Don't pass work through files or chat. Read the product pipeline with pipeline_read. To change anything in it, use pipeline_write: the person approves each write before it goes out, so say why you want it, then carry on and check back with pipeline_write_status.",
             }),
             "ping" => json!({}),
             "tools/list" => json!({ "tools": tools() }),
@@ -66,6 +69,40 @@ fn tools() -> Value {
                     "body": { "type": "string", "description": "The content, in Markdown" }
                 },
                 "required": ["kind", "title", "body"]
+            }
+        },
+        {
+            "name": "pipeline_read",
+            "description": "Call one of the product pipeline's read-only tools (get_work_brief, list_proposals, read_artifact, ...) as the person. A tool that changes the pipeline is refused here: use pipeline_write.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tool": { "type": "string", "description": "The pipeline tool's name" },
+                    "arguments": { "type": "object", "description": "Its arguments" }
+                },
+                "required": ["tool"]
+            }
+        },
+        {
+            "name": "pipeline_write",
+            "description": "Ask to call one of the product pipeline's tools that changes something (publish_artifact, set_proposal_status, ...). It doesn't run now: it waits in the person's Today until they approve or deny it, and you're told the outcome, or check with pipeline_write_status.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tool": { "type": "string", "description": "The pipeline tool's name" },
+                    "arguments": { "type": "object", "description": "Its arguments, exactly as they should be sent" },
+                    "why": { "type": "string", "description": "For the person deciding: what this changes and why, in a sentence or two" }
+                },
+                "required": ["tool", "arguments", "why"]
+            }
+        },
+        {
+            "name": "pipeline_write_status",
+            "description": "Whether a write you asked for with pipeline_write is still waiting, was sent (with the pipeline's answer), failed, or was denied (with the person's note).",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "id": { "type": "string", "description": "The write's id, from pipeline_write" } },
+                "required": ["id"]
             }
         },
         {
@@ -135,6 +172,37 @@ async fn call(http: &reqwest::Client, url: &str, session: &str, params: &Value) 
                 )
             })
         }
+        "pipeline_read" => request(http.post(format!("{url}/pipeline/read")).json(&json!({
+            "tool": args["tool"].as_str().unwrap_or(""),
+            "arguments": arguments(args),
+        })))
+        .await
+        .map(|value| value.to_string()),
+        "pipeline_write" => request(http.post(format!("{url}/pipeline/proposed")).json(&json!({
+            "from": session,
+            "tool": args["tool"].as_str().unwrap_or(""),
+            "arguments": arguments(args),
+            "why": args["why"].as_str().unwrap_or(""),
+        })))
+        .await
+        .map(|w| {
+            format!(
+                "Waiting for the person to approve it in Today: write {}. Nothing has been sent. Carry on, and check with pipeline_write_status.",
+                w["id"].as_str().unwrap_or("")
+            )
+        }),
+        "pipeline_write_status" => {
+            let id = args["id"].as_str().unwrap_or("");
+            request(http.get(format!("{url}/pipeline/writes/{id}")))
+                .await
+                .map(|w| match w["state"].as_str().unwrap_or("") {
+                    "pending" => "Still waiting for the person.".to_string(),
+                    "denied" => format!("Denied. {}", w["answer"].as_str().unwrap_or("")),
+                    "done" => format!("Sent. The pipeline answered: {}", w["answer"].as_str().unwrap_or("")),
+                    "failed" => format!("Approved, but the pipeline refused it: {}", w["answer"].as_str().unwrap_or("")),
+                    other => format!("It is {other}."),
+                })
+        }
         other => Err(format!("no tool {other}")),
     };
     match result {
@@ -157,4 +225,13 @@ async fn request(builder: reqwest::RequestBuilder) -> Result<Value, String> {
             .to_string());
     }
     Ok(body)
+}
+
+/// The arguments an agent gave a pipeline tool: an object, or JSON text of one, which some agents send.
+fn arguments(args: &Value) -> Value {
+    match &args["arguments"] {
+        Value::String(text) => serde_json::from_str(text).unwrap_or_else(|_| json!({})),
+        Value::Null => json!({}),
+        other => other.clone(),
+    }
 }

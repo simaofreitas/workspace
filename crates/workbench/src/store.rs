@@ -187,6 +187,47 @@ impl Store {
         Ok(())
     }
 
+    pub fn get_pipeline_write(&self, id: &str) -> Result<Option<PipelineWrite>> {
+        let db = self.db.lock().unwrap();
+        let json: Option<String> = db
+            .query_row(
+                "SELECT record FROM pipeline_writes WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        json.map(|j| Ok(serde_json::from_str(&j)?)).transpose()
+    }
+
+    /// Claim a write that waits on the person, so two presses of Approve can't both send it: under one lock, a pending
+    /// write becomes `sent` and comes back with `true`; any other comes back unchanged with `false`.
+    pub fn claim_pipeline_write(
+        &self,
+        id: &str,
+        by: &str,
+    ) -> Result<Option<(PipelineWrite, bool)>> {
+        let db = self.db.lock().unwrap();
+        let json: Option<String> = db
+            .query_row(
+                "SELECT record FROM pipeline_writes WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(json) = json else { return Ok(None) };
+        let mut write: PipelineWrite = serde_json::from_str(&json)?;
+        let claimed = write.state == crate::schema::WriteState::Pending;
+        if claimed {
+            write.state = crate::schema::WriteState::Sent;
+            write.by = by.into();
+            db.execute(
+                "UPDATE pipeline_writes SET record = ?2 WHERE id = ?1",
+                params![write.id, serde_json::to_string(&write)?],
+            )?;
+        }
+        Ok(Some((write, claimed)))
+    }
+
     /// What the workbench wrote to the pipeline, newest first.
     pub fn pipeline_writes(&self, limit: usize) -> Result<Vec<PipelineWrite>> {
         let db = self.db.lock().unwrap();

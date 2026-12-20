@@ -175,6 +175,16 @@ pub struct PipelineWrite {
     pub tool: String,
     pub arguments: serde_json::Value,
     pub by: String,
+    /// The agent that asked for it: a workbench session id, or a label such as `super:<chat>` for an agent outside
+    /// the workbench. Empty when the person made it, as with a decision.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub asked_by: String,
+    /// The thread the asking agent works on, when it is a workbench thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<String>,
+    /// Why the agent wants it, in its words, for the person deciding.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub why: String,
     pub state: WriteState,
     /// What the pipeline answered, or why it failed.
     #[serde(default)]
@@ -187,6 +197,10 @@ pub struct PipelineWrite {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WriteState {
+    /// An agent asked for it and it waits on the person. Nothing has gone out.
+    Pending,
+    /// The person said no. Nothing went out.
+    Denied,
     Sent,
     Done,
     Failed,

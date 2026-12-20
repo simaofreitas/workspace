@@ -5,6 +5,7 @@
 //! `wb pipeline login` runs the sign-in and writes `pipeline.json` (owner-only) in the workbench home. From then on
 //! only the daemon refreshes it, since each refresh token works once.
 
+pub mod proposed;
 pub mod today;
 
 use crate::schema::{Origin, OriginKind, PipelineWrite, SCHEMA_VERSION, WriteState, new_id};
@@ -357,6 +358,9 @@ impl Client {
         decision: Decision,
         note: &str,
     ) -> Result<String> {
+        if let Some(id) = item.strip_prefix(proposed::PREFIX) {
+            return self.decide_write(store, by, id, decision, note).await;
+        }
         let id = proposal_id(item)?;
         let current = self.proposal_status(id).await?;
         if !DECIDABLE.contains(&current.as_str()) {
@@ -369,33 +373,16 @@ impl Client {
         if !note.trim().is_empty() {
             arguments["reason"] = json!(note.trim());
         }
-        self.write(store, by, item, "set_proposal_status", arguments)
-            .await
+        let record = PipelineWrite::new(by, item, "set_proposal_status", arguments);
+        self.write(store, record).await
     }
 
     /// The only way to change something in the pipeline: every write is on record before it goes out.
-    async fn write(
-        &self,
-        store: &Store,
-        by: &str,
-        item: &str,
-        tool: &str,
-        arguments: Value,
-    ) -> Result<String> {
-        let mut record = PipelineWrite {
-            schema_version: SCHEMA_VERSION,
-            id: new_id("wrt"),
-            item: item.into(),
-            tool: tool.into(),
-            arguments: arguments.clone(),
-            by: by.into(),
-            state: WriteState::Sent,
-            answer: String::new(),
-            at: Utc::now(),
-            answered_at: None,
-        };
+    /// A write an agent asked for goes through here too, once the person approves it.
+    async fn write(&self, store: &Store, mut record: PipelineWrite) -> Result<String> {
+        record.state = WriteState::Sent;
         store.put_pipeline_write(&record)?;
-        let answer = self.call_tool(tool, arguments).await;
+        let answer = self.call_tool(&record.tool, record.arguments.clone()).await;
         (record.state, record.answer) = match &answer {
             Ok(value) => (
                 WriteState::Done,
@@ -413,11 +400,23 @@ impl Client {
     /// Call one of the pipeline's tools as the signed-in person and return its JSON result. Private, so that writes
     /// can't go around `write`.
     async fn call_tool(&self, name: &str, arguments: Value) -> Result<Value> {
+        let answer = self
+            .rpc(
+                "tools/call",
+                json!({ "name": name, "arguments": arguments }),
+                name,
+            )
+            .await?;
+        tool_result(name, &answer)
+    }
+
+    /// One JSON-RPC call to the pipeline's MCP server as the signed-in person, refreshing the sign-in once if refused.
+    async fn rpc(&self, method: &str, params: Value, name: &str) -> Result<Value> {
         let message = json!({
             "jsonrpc": "2.0",
             "id": 1,
-            "method": "tools/call",
-            "params": { "name": name, "arguments": arguments },
+            "method": method,
+            "params": params,
         });
         let mut token = self.access_token(false).await?;
         let mut response = self.post_mcp(&token, &message).await?;
@@ -433,7 +432,7 @@ impl Client {
             .with_context(|| format!("calling the pipeline's {name}"))?
             .json()
             .await?;
-        tool_result(name, &answer)
+        Ok(answer)
     }
 
     async fn post_mcp(&self, token: &str, message: &Value) -> Result<reqwest::Response> {
@@ -513,8 +512,29 @@ impl Decision {
     }
 }
 
+impl PipelineWrite {
+    /// A write the person asked for themselves, ready to send.
+    pub fn new(by: &str, item: &str, tool: &str, arguments: Value) -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            id: new_id("wrt"),
+            item: item.into(),
+            tool: tool.into(),
+            arguments,
+            by: by.into(),
+            asked_by: String::new(),
+            thread: None,
+            why: String::new(),
+            state: WriteState::Sent,
+            answer: String::new(),
+            at: Utc::now(),
+            answered_at: None,
+        }
+    }
+}
+
 fn proposal_id(item: &str) -> Result<&str> {
-    if item.starts_with("pr:") {
+    if item.starts_with("pr:") || item.starts_with("change:") {
         bail!("the pipeline has no way to record a decision on a pull request yet");
     }
     ["notion:", "proposal:"]
