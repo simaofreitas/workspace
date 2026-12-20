@@ -27,10 +27,10 @@ const LONGEST_DETAIL = 20_000;
 
 type Ask = "approve" | "request_changes" | "refine";
 
-const ASKS: Record<Ask, { label: string; placeholder: string; busy: string; done: string; needsNote: boolean }> = {
-  approve: { label: "Approve", placeholder: "Add a note (optional)", busy: "Approving", done: "Approved", needsNote: false },
-  request_changes: { label: "Request changes", placeholder: "What should change?", busy: "Sending", done: "Changes requested", needsNote: true },
-  refine: { label: "Refine", placeholder: "What should the agent refine?", busy: "Sending", done: "Sent to the agent", needsNote: true },
+const ASKS: Record<Ask, { label: string; icon: string; placeholder: string; busy: string; done: string; needsNote: boolean }> = {
+  approve: { label: "Approve", icon: "check", placeholder: "Add a note (optional)", busy: "Approving", done: "Approved", needsNote: false },
+  request_changes: { label: "Request changes", icon: "comment", placeholder: "What should change?", busy: "Sending", done: "Changes requested", needsNote: true },
+  refine: { label: "Refine", icon: "wand", placeholder: "What should the agent refine?", busy: "Sending", done: "Sent to the agent", needsNote: true },
 };
 const DECIDABLE = ["proposal", "pull_request", "pipeline_write"];
 
@@ -320,7 +320,7 @@ export default class Today extends View {
     const outcome = outcomes.get(item.id);
     const busy = outcome?.state === "busy";
     const ask = (key: Ask) =>
-      button(ASKS[key].label).id(`ask:${key}`).disabled(busy).on_click(() => { this.asking = key; this.draft = ""; });
+      icon_button(ASKS[key].icon).id(`ask:${key}`).tooltip(ASKS[key].label).disabled(busy).on_click(() => { this.asking = key; this.draft = ""; });
     return v_flex().flex_shrink_0().gap(6).px(12).pb(8).children([
       this.asking ? this.composer(item, this.asking, busy) : h_flex().flex_wrap().gap(6).children([
         ...(DECIDABLE.includes(item.kind)
@@ -328,15 +328,15 @@ export default class Today extends View {
               ask("approve").variant("primary"),
               ask("request_changes"),
               !write && ask("refine").disabled(busy || !thread?.agent)
-                .tooltip(thread?.agent ? "Send the agent a note" : "Start a thread first: Refine messages its agent"),
+                .tooltip(thread?.agent ? "Refine: send the agent a note" : "Refine: start a thread first, it messages that agent"),
             ]
           : []),
-        thread && !thread.agent && button("Send the brief").id("resume").icon("send").disabled(busy)
-          .tooltip("The worktree is ready, but its agent hasn't had the brief").on_click(() => { this.resume(item); }),
+        thread && !thread.agent && icon_button("send").id("resume").disabled(busy)
+          .tooltip("Send the brief: the worktree is ready, but its agent hasn't had it").on_click(() => { this.resume(item); }),
         write ? null : thread
-          ? button("Open thread").id("thread").icon("arrow-up-right").on_click(() => { this.openThread(item); })
-          : button("Start thread").id("start").icon("play").disabled(busy || this.projects.length === 0)
-              .tooltip("Plan this with an agent in a new worktree")
+          ? icon_button("arrow-up-right").id("thread").tooltip("Open thread").on_click(() => { this.openThread(item); })
+          : icon_button("play").id("start").disabled(busy || this.projects.length === 0)
+              .tooltip("Start thread: plan this with an agent in a new worktree")
               .menu([
                 { header: "New worktree in" },
                 ...this.projects.map((project) => ({ label: project.name, on_click: () => { this.start(item, project); } })),
