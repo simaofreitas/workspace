@@ -1,5 +1,5 @@
 import {
-  View, div, h_flex, v_flex, text, icon, badge, button, icon_button, input, list, markdown, segmented, spinner, notify, open, openUrl,
+  View, div, h_flex, v_flex, text, icon, button, icon_button, input, list, markdown, segmented, spinner, notify, open, openUrl,
   storage,
 } from "sc";
 import { answer, loadAnswers, loadBrief, type Answer, type Brief, type Question } from "./brief";
@@ -13,17 +13,18 @@ const GROUPS: { key: Group; title: string }[] = [
   { key: "new", title: "New" },
 ];
 
-const KINDS: Record<string, { label: string; color: "info" | "accent" | "warning" | "error" }> = {
-  linear: { label: "Linear", color: "info" },
-  pull_request: { label: "Review", color: "accent" },
-  proposal: { label: "Proposal", color: "warning" },
-  signal: { label: "Signal", color: "error" },
-  pipeline_write: { label: "Write", color: "warning" },
+const KINDS: Record<string, { label: string; icon: string; color: "info" | "accent" | "warning" | "error" }> = {
+  linear: { label: "Linear issue", icon: "issue-opened", color: "info" },
+  pull_request: { label: "Review", icon: "pull-request", color: "accent" },
+  proposal: { label: "Proposal", icon: "lightbulb-sparkle", color: "warning" },
+  signal: { label: "Signal", icon: "bug", color: "error" },
+  pipeline_write: { label: "Agent's write", icon: "tool-edit", color: "warning" },
 };
 
 // `list()` needs every row, group titles included, to be the same height.
-const ROW = 42;
+const ROW = 26;
 const WIDE = 600;
+const ROOMY = 480;
 // A write can carry a whole HTML page.
 const LONGEST_DETAIL = 20_000;
 const BRIEF_FRESH_MS = 5 * 60_000;
@@ -378,27 +379,28 @@ export default class Today extends View {
   }
 
   title(title: string, count: number) {
-    return h_flex().id(`group:${title}`).h(ROW).w_full().items_end().px(12).pb(6).gap(6).children([
+    return h_flex().id(`group:${title}`).h(ROW).w_full().px(12).gap(6).children([
       text(title).text_size(11).font_medium().text_color("muted"),
       text(count).text_size(11).text_color("faint").tabular(),
     ]);
   }
 
+  /** One line, with the source and age in columns. */
   row(item: Item) {
-    return v_flex().id(item.id).h(ROW).w_full().justify_center().gap(2).px(12).children([
-      h_flex().gap(8).min_w(0).children([
-        text(item.title).flex_1().min_w(0).truncate().text_size(12.5),
-        text(ageOf(item.updated_at)).flex_shrink_0().text_size(11).text_color("faint").tabular(),
-      ]),
-      this.origin(item),
+    const roomy = this.context.width >= ROOMY;
+    const title = item.title.replace(/^(Review|Decide): /, "");
+    return h_flex().id(item.id).h(ROW).w_full().px(12).gap(8).children([
+      kindIcon(item),
+      text(title).flex_1().min_w(0).truncate().text_size(12.5).tooltip(`${item.title}\n${item.source}`),
+      text(roomy ? item.source : shortSource(item)).w(roomy ? 130 : 62).flex_shrink_0().truncate().text_size(11).text_color("muted"),
+      text(ageOf(item.updated_at)).w(24).flex_shrink_0().text_right().text_size(11).text_color("faint").tabular(),
     ]);
   }
 
   origin(item: Item) {
-    const kind = KINDS[item.kind] ?? { label: item.kind, color: "info" as const };
     return h_flex().gap(6).min_w(0).children([
-      badge(kind.label).color(kind.color).flex_shrink_0(),
-      text(item.source).min_w(0).truncate().text_size(11).text_color("muted"),
+      kindIcon(item),
+      text(`${kindOf(item).label} · ${item.source}`).min_w(0).truncate().text_size(11).text_color("muted"),
     ]);
   }
 
@@ -533,6 +535,22 @@ export default class Today extends View {
     return text(said).flex_shrink_0().px(12).py(6).border_t(1).border_color("separator")
       .text_size(11).text_color(error ? "warning" : "faint").truncate().tooltip(error || said);
   }
+}
+
+function kindOf(item: Item) {
+  return KINDS[item.kind] ?? { label: item.kind, icon: "circle", color: "info" as const };
+}
+
+function kindIcon(item: Item) {
+  const { label, icon: name, color } = kindOf(item);
+  return icon(name).w(13).h(13).flex_shrink_0().text_color(color).tooltip(label);
+}
+
+/** What fits a narrow column: "solea#1382 +1", and nothing where the icon already says it or it is a chat's id. */
+function shortSource(item: Item): string {
+  if (item.kind === "proposal" || item.source.startsWith("super:")) return "";
+  const [first, ...more] = item.source.split(", ");
+  return more.length ? `${first} +${more.length}` : first;
 }
 
 function blank(name: string, title: string, why = "") {
