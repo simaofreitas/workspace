@@ -45,12 +45,25 @@ export async function loadBrief(fetch: Fetch, ref: string): Promise<Brief> {
 
 const TOOL = "answer_question";
 
+/** A change to the pipeline that someone asked for. `asked_by` is `super:<chat>` for an agent in Super. */
+export type Write = { id: string; tool: string; state: string; asked_by?: string; arguments?: Record<string, any>; answer?: Text };
+
+/** The core's record of them, newest first. */
+export function loadWrites(fetch: Fetch): Promise<Write[]> {
+  return ask(fetch, "/pipeline/writes");
+}
+
+/** The question a write answers, if that is what it does. */
+export function questionOf(write: Write): string | undefined {
+  return write.tool === TOOL ? write.arguments?.question_id : undefined;
+}
+
 /** The newest answer to each question, by question id. */
-export async function loadAnswers(fetch: Fetch): Promise<Record<string, Answer>> {
+export function answersIn(writes: Write[]): Record<string, Answer> {
   const answers: Record<string, Answer> = {};
-  for (const write of await ask(fetch, "/pipeline/writes")) {
-    const id = write.arguments?.question_id;
-    if (write.tool === TOOL && id && !answers[id]) answers[id] = answerOf(write);
+  for (const write of writes) {
+    const id = questionOf(write);
+    if (id && !answers[id]) answers[id] = answerOf(write);
   }
   return answers;
 }

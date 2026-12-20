@@ -1,5 +1,6 @@
 // My stacks of pull requests: read from GitHub and the local checkout, and changed only through `gh stack`.
 import type { Exec } from "./pipeline";
+import { graphql, output } from "./programs";
 import { read, type Run, type Worktree } from "./threads";
 
 export type Action = "restack" | "submit" | "sync";
@@ -162,17 +163,6 @@ function restackOf(pull: Pull, trunk: string, behind: number, local?: Local, bas
   if (pull.mergeable === "CONFLICTING") return `Needs a restack: it conflicts with ${pull.baseRefName}`;
   // Every branch falls behind a busy trunk, so that alone isn't worth a warning.
   return stacked && behind > 0 ? moved : null;
-}
-
-async function graphql(exec: Exec, query: string, variables: Record<string, string> = {}): Promise<any> {
-  const args = Object.entries(variables).flatMap(([name, value]) => ["-f", `${name}=${value}`]);
-  return JSON.parse(await output(exec, "gh", ["api", "graphql", "-f", `query=${query}`, ...args])).data;
-}
-
-async function output(exec: Exec, program: string, args: string[], cwd?: string): Promise<string> {
-  const { code, stdout, stderr } = await exec(program, args, cwd ? { cwd } : {});
-  if (code !== 0) throw new Error(stderr.trim() || `${program} failed`);
-  return stdout;
 }
 
 /** How many commits each stacked branch's base has gained since, by pull request URL. */

@@ -27,7 +27,7 @@ export type Worktree = {
   workspaceId: string;
 };
 /** The chat selected in the app. `ref` is the work it is about, when that is known. */
-export type Chat = { key: string; path: string; ref: string | null };
+export type Chat = { key: string; worktree: Worktree; ref: string | null };
 
 const KEY = "threads";
 let threads: Record<string, Thread> = {};
@@ -73,7 +73,7 @@ async function chatIn(run: Run, worktree: Worktree): Promise<Chat> {
     ref = here.find((id) => threads[id].agent === active?.stable_target_id) ?? ref;
   }
   // A chat Workbench didn't start is about the issue or pull request its worktree is linked to.
-  return { key, path: worktree.path, ref: ref ?? (worktree.issue_key ? `linear:${worktree.issue_key}` : worktree.pr?.url ?? null) };
+  return { key, worktree, ref: ref ?? (worktree.issue_key ? `linear:${worktree.issue_key}` : worktree.pr?.url ?? null) };
 }
 
 export async function read(run: Run): Promise<{ projects: Project[]; worktrees: Worktree[] }> {
@@ -162,6 +162,11 @@ export async function refine(app: App, item: Item, sample: boolean, note: string
   }
   if (agent.provider_key !== "claude") throw new Error("Refine needs a Claude agent: only Claude's pipeline writes can be held for approval");
   await message(app, thread.worktree, thread.agent, refinePrompt(item, sample, note));
+}
+
+/** How the core names the worktree's chats when their agents ask it for something. */
+export async function chatsIn(run: Run, worktree: string): Promise<string[]> {
+  return (await agentsIn(run, worktree)).map((agent) => agent.stable_target_id.replace(/^chat:/, "super:"));
 }
 
 async function agentsIn(run: Run, worktree: string): Promise<Agent[]> {

@@ -1,8 +1,8 @@
 // The Stacks page, shared by every open copy of the sidebar.
-import { app as host, button, div, exec, h_flex, icon, icon_button, notify, openUrl, spinner, storage, text, v_flex } from "sc";
-import type { Exec } from "./pipeline";
+import { app as host, button, div, h_flex, icon, icon_button, notify, openUrl, spinner, storage, text, v_flex } from "sc";
+import { program } from "./programs";
 import { loadStacks, makeWorktree, plan, run, type Action, type App, type Branch, type Plan, type Result, type Stack } from "./stacks";
-import { read, select } from "./threads";
+import { read, select, type Worktree } from "./threads";
 
 const FRESH_MS = 2 * 60_000;
 const ROW = 26;
@@ -28,10 +28,11 @@ export class Stacks {
   error = "";
   job: Job | null = null;
   opening: Opening | null = null;
+  /** The worktree that every stack was asked for in. Another one shows only its own again. */
+  private everyIn: string | null = null;
   private at = 0;
   private reading: Promise<void> | null = null;
-  // Not a view's own `exec`: closing the sidebar would stop `gh stack` halfway through a rebase.
-  private app: App = { run: (c, a) => host.run(c, a), exec: queued((p, a, o) => exec(p, a, o)) };
+  private app: App = { run: (c, a) => host.run(c, a), exec: program };
 
   constructor(private changed: () => void) {}
 
@@ -67,8 +68,8 @@ export class Stacks {
     await this.refresh();
     const stacks = this.stacks ?? [];
     if (action === "sync") return stacks.length ? this.begin(action, stacks) : notify("No stacks to sync", this.error);
-    const selected = (await read(this.app.run)).worktrees.find((w) => w.selected)?.path;
-    const stack = selected && stacks.find((s) => s.branches.some((b) => b.worktree?.path === selected));
+    const selected = (await read(this.app.run)).worktrees.find((w) => w.selected);
+    const stack = stacks.find((s) => has(s, selected));
     if (stack) return this.begin(action, [stack]);
     await notify(`Nothing to ${action}`, "The selected chat isn't on a branch of one of your stacks");
   }
@@ -118,18 +119,15 @@ export class Stacks {
 
   async open(stack: Stack, branch: Branch): Promise<void> {
     if (this.busy) return;
-    if (!branch.worktree) {
-      this.job = null;
-      this.opening = { stack, branch, busy: false, error: "" };
-      return this.changed();
-    }
-    const there = (await read(this.app.run)).worktrees.find((w) => w.path === branch.worktree!.path);
-    if (there) return this.show(there);
-    branch.worktree = null;
-    return this.open(stack, branch);
+    // The list may be older than the worktree, or than its removal.
+    branch.worktree = (await read(this.app.run)).worktrees.find((w) => w.project_id === stack.project?.id && w.branch === branch.name) ?? null;
+    if (branch.worktree) return this.show(branch.worktree);
+    this.job = null;
+    this.opening = { stack, branch, busy: false, error: "" };
+    this.changed();
   }
 
-  private async show(worktree: Parameters<typeof select>[1]) {
+  private async show(worktree: Worktree) {
     await select(this.app.run, worktree).catch((e) => notify("Couldn't open the worktree", said(e)));
   }
 
@@ -152,22 +150,31 @@ export class Stacks {
     this.changed();
   }
 
-  draw(selected: string | null) {
+  /** The selected worktree's stack, or every stack when it isn't on one. */
+  draw(selected: Worktree | null) {
     const { stacks } = this;
     if (!stacks) {
       return v_flex().flex_1().items_center().justify_center().p(20).child(
         this.error ? text(`Can't read your stacks: ${this.error}`).text_size(12).text_color("warning").text_center() : spinner());
     }
+    const own = stacks.find((stack) => has(stack, selected));
+    const every = !own || this.everyIn === selected?.path;
     return v_flex().flex_1().min_h(0).w_full().children([
       stacks.length
-        ? v_flex().id("stacks").flex_1().min_h(0).overflow_y_scroll().pb(8).children(stacks.map((stack) => this.stack(stack, selected)))
+        ? v_flex().id("stacks").flex_1().min_h(0).overflow_y_scroll().pb(8).children([
+            !own && quiet("This chat's branch isn't in a stack. All your stacks:").px(12).pt(6),
+            ...(every ? stacks : [own]).map((stack) => this.stack(stack, selected)),
+            own && stacks.length > 1 && h_flex().px(12).pt(8).child(
+              button(every ? "Show only this chat's stack" : `Show all ${stacks.length} stacks`).id("every").variant("ghost")
+                .on_click(() => { this.everyIn = every ? null : selected!.path; this.changed(); })),
+          ])
         : v_flex().flex_1().items_center().justify_center().child(text("No open stacks").text_size(12).text_color("muted")),
       this.error && text("Couldn't refresh. Showing the last stacks.").flex_shrink_0().px(12).py(6).text_size(11).text_color("warning").truncate().tooltip(this.error),
       this.opening ? this.asksToOpen(this.opening) : this.job && this.panel(this.job),
     ]);
   }
 
-  private stack(stack: Stack, selected: string | null) {
+  private stack(stack: Stack, selected: Worktree | null) {
     const { branches } = stack;
     const act = (action: Action) =>
       icon_button(ACTIONS[action].icon).id(`${action}:${stack.id}`).variant("ghost").disabled(this.busy)
@@ -184,9 +191,9 @@ export class Stacks {
     ]);
   }
 
-  private branch(stack: Stack, branch: Branch, selected: string | null) {
+  private branch(stack: Stack, branch: Branch, selected: Worktree | null) {
     const review = REVIEWS[branch.review];
-    const here = !!branch.worktree && branch.worktree.path === selected;
+    const here = has(stack, selected) && branch.name === selected?.branch;
     const mark = (name: string, color: "success" | "error" | "muted" | "faint" | "warning", tip: string) =>
       icon(name).w(12).h(12).flex_shrink_0().text_color(color).tooltip(tip);
     return h_flex().w_full().h(ROW).pl(12).pr(8).gap(4).when(here, (row) => row.bg("selected")).children([
@@ -256,21 +263,8 @@ export class Stacks {
   }
 }
 
-/** Super refuses a fifth request in flight, and the rest of the sidebar needs some too. */
-function queued(exec: Exec): Exec {
-  let running = 0;
-  const waiting: (() => void)[] = [];
-  return async (program, args, options) => {
-    if (running >= 2) await new Promise<void>((go) => waiting.push(go));
-    else running++;
-    try {
-      return await exec(program, args, options);
-    } finally {
-      const next = waiting.shift();
-      if (next) next();
-      else running--;
-    }
-  };
+function has(stack: Stack, worktree: Worktree | null | undefined): boolean {
+  return !!worktree && stack.project?.id === worktree.project_id && stack.branches.some((b) => b.name === worktree.branch);
 }
 
 function panel(children: unknown[]) {

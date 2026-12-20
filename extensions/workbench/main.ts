@@ -2,11 +2,13 @@ import {
   View, div, h_flex, v_flex, text, icon, button, icon_button, input, list, markdown, segmented, spinner, notify, open, openUrl,
   storage,
 } from "sc";
-import { answer, loadAnswers, loadBrief, type Answer, type Brief, type Question } from "./brief";
-import { briefPage } from "./brief_page";
+import { loadApprovals, pullKey, type Approvals } from "./approvals";
+import { answer, answersIn, loadBrief, loadWrites, questionOf, type Answer, type Brief, type Question, type Write } from "./brief";
+import { briefPage, section, type Child } from "./brief_page";
+import { program } from "./programs";
 import { Stacks } from "./stacks_page";
 import { decide, loadToday, type Group, type Item, type Loaded } from "./today";
-import { loadThreads, openThread, refine, resumeThread, startThread, sync, threadOf, type App, type Chat, type Project } from "./threads";
+import { chatsIn, loadThreads, openThread, refine, resumeThread, startThread, sync, threadOf, type App, type Chat, type Project } from "./threads";
 
 const GROUPS: { key: Group; title: string }[] = [
   { key: "waiting", title: "Waiting on you" },
@@ -28,6 +30,7 @@ const WIDE = 600;
 const ROOMY = 480;
 // A write can carry a whole HTML page.
 const LONGEST_DETAIL = 20_000;
+const WAITING = 600;
 const BRIEF_FRESH_MS = 5 * 60_000;
 
 type Ask = "approve" | "request_changes" | "refine";
@@ -50,6 +53,7 @@ const stacks = new Stacks(() => { for (const view of views) view.notify(); });
 const outcomes = new Map<string, Outcome>();
 const briefs = new Map<string, { brief: Brief; at: number }>();
 const briefErrors = new Map<string, string>();
+const approvals = new Map<string, Approvals>();
 
 export default class Today extends View {
   loaded: Loaded | null = null;
@@ -58,6 +62,8 @@ export default class Today extends View {
   error = "";
   projects: Project[] = [];
   asking: Ask | null = null;
+  /** The item being asked about: Brief can show several at once. */
+  askingOn: string | null = null;
   draft = "";
 
   page: Page = "today";
@@ -65,6 +71,10 @@ export default class Today extends View {
   /** The work whose brief shows: the selected chat's, or a thread's just started until another chat is selected. */
   about: string | null = null;
   answers: Record<string, Answer> = {};
+  writes: Write[] = [];
+  /** The selected worktree's chats, as the core names them. */
+  chats: string[] = [];
+  approvalsError = "";
   answering: string | null = null;
   answerDraft = "";
   answerProblem = "";
@@ -130,6 +140,13 @@ export default class Today extends View {
     if (!moved && chat?.ref === this.chat?.ref) return;
     this.chat = chat;
     if (this.page === "stacks") this.notify();
+    if (moved) {
+      this.chats = [];
+      if (this.page === "brief") {
+        this.stopAsking();
+        this.readWrites();
+      }
+    }
     this.showWork(chat?.ref ?? null);
   }
 
@@ -144,6 +161,7 @@ export default class Today extends View {
   turnTo(page: Page) {
     this.page = page;
     this.stopAnswering();
+    this.stopAsking();
     this.saveSoon();
     this.notify();
     if (page !== "today") this.readProjects();
@@ -159,7 +177,48 @@ export default class Today extends View {
     return row && "item" in row && row.item.kind !== "pipeline_write" && !this.loaded?.sample ? row.item.id : null;
   }
 
+  /** What agents asked to change, and which of them work in the selected worktree. */
+  async readWrites() {
+    const path = this.page === "brief" ? this.chat?.worktree.path : undefined;
+    try {
+      const [writes, chats] = await Promise.all([loadWrites((u, o) => this.fetch(u, o)), path ? chatsIn((c, a) => this.run(c, a), path) : []]);
+      this.writes = writes;
+      this.answers = answersIn(writes);
+      if (path === this.chat?.worktree.path) this.chats = chats;
+    } catch (e) {
+      console.log(`workbench: writes: ${e}`);
+    }
+    this.notify();
+  }
+
+  async readApprovals({ pull_requests = [] }: Brief) {
+    try {
+      for (const [key, found] of await loadApprovals(program, pull_requests)) approvals.set(key, found);
+      this.approvalsError = "";
+    } catch (e) {
+      this.approvalsError = e instanceof Error ? e.message : String(e);
+      console.log(`workbench: approvals: ${e}`);
+    }
+    this.notify();
+  }
+
+  /** What waits for the person on the selected chat's work: what its agents and their own answers ask for, and the work itself. */
+  waiting(brief: Brief | null | undefined): Item[] {
+    if (this.loaded?.sample) return [];
+    const refs = [this.about, brief?.ref, ...(brief?.proposals ?? []).map((p) => p.ref)];
+    const pulls = (brief?.pull_requests ?? []).map((pr) => `${pr.repo.split("/").pop()}#${pr.number}`);
+    const questions = (brief?.open_questions ?? []).map((q) => q.id);
+    return (this.loaded?.today.items ?? []).filter((item) => {
+      if (item.group !== "waiting") return false;
+      if (item.kind === "pull_request") return refs.includes(item.id) || item.source.split(", ").some((pull) => pulls.includes(pull));
+      if (item.kind !== "pipeline_write") return refs.includes(item.id);
+      const write = this.writes.find((w) => `write:${w.id}` === item.id);
+      return !!write && (this.chats.includes(write.asked_by ?? "") || questions.includes(questionOf(write) ?? ""));
+    });
+  }
+
   async readBrief(again = false) {
+    if (this.page === "brief") this.readWrites();
     const ref = this.showing();
     if (!ref) return;
     const kept = briefs.get(ref);
@@ -167,7 +226,9 @@ export default class Today extends View {
       if (again || !kept || Date.now() - kept.at > BRIEF_FRESH_MS) {
         briefs.set(ref, { brief: await loadBrief((u, o) => this.fetch(u, o), ref), at: Date.now() });
       }
-      if (briefs.get(ref)?.brief.open_questions?.length) this.answers = await loadAnswers((u, o) => this.fetch(u, o));
+      const { brief } = briefs.get(ref)!;
+      if (this.page !== "brief" && brief.open_questions?.length) await this.readWrites();
+      if (briefs.get(ref) !== kept || brief.pull_requests?.some((pr) => !approvals.has(pullKey(pr)))) this.readApprovals(brief);
       briefErrors.delete(ref);
     } catch (e) {
       briefErrors.set(ref, e instanceof Error ? e.message : String(e));
@@ -270,6 +331,7 @@ export default class Today extends View {
 
   stopAsking() {
     this.asking = null;
+    this.askingOn = null;
     this.draft = "";
   }
 
@@ -329,7 +391,7 @@ export default class Today extends View {
       return decide((url, options) => this.fetch(url, options), item, ask, note);
     });
     // A failed note stays in the box, to send again.
-    if (worked && this.selected === item.id) this.stopAsking();
+    if (worked && (this.askingOn ?? this.selected) === item.id) this.stopAsking();
     if (worked && ask !== "refine") this.refresh();
     this.notify();
   }
@@ -356,7 +418,7 @@ export default class Today extends View {
     return v_flex().size_full().children([
       this.header(),
       this.page === "stacks"
-        ? stacks.draw(this.chat?.path ?? null)
+        ? stacks.draw(this.chat?.worktree ?? null)
         : this.page === "brief"
         ? this.brief()
         : this.rows.length === 0
@@ -447,16 +509,18 @@ export default class Today extends View {
       ]);
   }
 
-  actions(item: Item) {
+  /** In the Brief, the item's thread is the chat it shows beside, so only the decisions are left. */
+  actions(item: Item, inBrief = false) {
     const thread = threadOf(item);
     // A write is already an agent's work: there is nothing to start or refine, only to send or not.
     const write = item.kind === "pipeline_write";
     const outcome = outcomes.get(item.id);
     const busy = outcome?.state === "busy";
     const ask = (key: Ask) =>
-      icon_button(ASKS[key].icon).id(`ask:${key}`).tooltip(ASKS[key].label).disabled(busy).on_click(() => { this.asking = key; this.draft = ""; });
-    return v_flex().flex_shrink_0().gap(6).px(12).pb(8).children([
-      this.asking ? this.composer(item, this.asking, busy) : h_flex().flex_wrap().gap(6).children([
+      icon_button(ASKS[key].icon).id(inBrief ? `ask:${key}:${item.id}` : `ask:${key}`).tooltip(ASKS[key].label).disabled(busy)
+        .on_click(() => { this.asking = key; this.askingOn = item.id; this.draft = ""; });
+    return v_flex().flex_shrink_0().gap(6).when(!inBrief, (el) => el.px(12).pb(8)).children([
+      this.asking && (this.askingOn ?? this.selected) === item.id ? this.composer(item, this.asking, busy) : h_flex().flex_wrap().gap(6).children([
         ...(DECIDABLE.includes(item.kind)
           ? [
               ask("approve").variant("primary"),
@@ -465,9 +529,9 @@ export default class Today extends View {
                 .tooltip(thread?.agent ? "Refine: send the agent a note" : "Refine: start a thread first, it messages that agent"),
             ]
           : []),
-        thread && !thread.agent && icon_button("send").id("resume").disabled(busy)
+        !inBrief && thread && !thread.agent && icon_button("send").id("resume").disabled(busy)
           .tooltip("Send the brief: the worktree is ready, but its agent hasn't had it").on_click(() => { this.resume(item); }),
-        write ? null : thread
+        write || inBrief ? null : thread
           ? icon_button("arrow-up-right").id("thread").tooltip("Open thread").on_click(() => { this.openThread(item); })
           : icon_button("play").id("start").disabled(busy || this.projects.length === 0)
               .tooltip("Start thread: plan this with an agent in a new worktree")
@@ -500,19 +564,39 @@ export default class Today extends View {
 
   brief() {
     const brief = this.about ? briefs.get(this.about)?.brief : null;
+    const waiting = this.waitingSection(brief);
     if (!brief) {
+      if (waiting.length) return v_flex().id("waiting-only").flex_1().min_h(0).overflow_y_scroll().px(12).pt(4).pb(16).gap(16).children(waiting);
       if (!this.about) return blank("book", "No brief for this chat", "It isn't a Workbench thread, and its worktree has no linked issue or pull request");
       const failed = briefErrors.get(this.about);
       if (failed) return blank("circle-alert", "Can't read the brief", failed);
       return v_flex().flex_1().items_center().justify_center().child(spinner());
     }
-    return this.drawBrief(brief, false);
+    return this.drawBrief(brief, false, waiting);
   }
 
-  drawBrief(brief: Brief, titled: boolean) {
+  waitingSection(brief: Brief | null | undefined): Child[] {
+    const items = this.waiting(brief);
+    return items.length === 0 ? [] : [section("Waiting on you", items.map((item) => {
+      const id = `waiting:${item.id}`;
+      const cut = item.detail.length > WAITING && !this.whole.has(id);
+      return v_flex().id(id).gap(6).p(8).rounded(6).bg("surface").children([
+        h_flex().gap(6).min_w(0).children([kindIcon(item), text(item.title).flex_1().min_w(0).text_size(12.5).line_clamp(2)]),
+        markdown(cut ? `${item.detail.slice(0, WAITING).trimEnd()}…` : shown(item.detail)),
+        item.detail.length > WAITING && h_flex().child(button(cut ? "Show all" : "Show less").id(`whole:${id}`).variant("ghost")
+          .on_click(() => { if (!this.whole.delete(id)) this.whole.add(id); })),
+        this.actions(item, true),
+      ]);
+    }))];
+  }
+
+  drawBrief(brief: Brief, titled: boolean, waiting: Child[] = []) {
     return briefPage({
       brief,
       titled,
+      waiting,
+      approvals,
+      unread: this.approvalsError,
       answers: this.answers,
       answering: this.answering,
       draft: this.answerDraft,

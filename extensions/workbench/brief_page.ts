@@ -1,7 +1,8 @@
 import { badge, button, div, h_flex, icon, icon_button, input, markdown, openUrl, spinner, text, v_flex } from "sc";
+import { pullKey, type Approvals } from "./approvals";
 import type { Answer, Brief, Finding, Question, Signal } from "./brief";
 
-type Child = ReturnType<typeof div> | null | false | undefined | "";
+export type Child = ReturnType<typeof div> | null | false | undefined | "";
 
 const QUOTES = 3;
 const PITCH = 600;
@@ -10,6 +11,11 @@ export type BriefPage = {
   brief: Brief;
   /** The title already shows above the page. */
   titled: boolean;
+  /** What waits for the person's approval, shown first. */
+  waiting: Child[];
+  approvals: Map<string, Approvals>;
+  /** Why the approvals couldn't be read. */
+  unread: string;
   answers: Record<string, Answer>;
   /** The question being answered, and the text so far. */
   answering: string | null;
@@ -48,7 +54,7 @@ export function briefPage(page: BriefPage) {
     some(brief.open_questions) && section("Open questions", brief.open_questions!.map((q) => question(page, q))),
     some(brief.decisions) && section("Decided", brief.decisions!.map((d, i) =>
       v_flex().gap(2).children([link(`decision:${i}`, d.decision, d.url), d.why && quiet(d.why)]))),
-    some(brief.pull_requests) && section("Open pull requests", brief.pull_requests!.map((pr) =>
+    some(brief.pull_requests) && section("Open pull requests", [...brief.pull_requests!.map((pr) => v_flex().gap(4).children([
       h_flex().flex_wrap().gap(6).min_w(0).children([
         link(`pr:${pr.repo}#${pr.number}`, `${pr.repo}#${pr.number}`, pr.url),
         pr.draft && badge("Draft"),
@@ -57,15 +63,35 @@ export function briefPage(page: BriefPage) {
         pr.behind_main && badge("Behind main"),
         some(pr.unresolved) && badge(`${pr.unresolved!.length} unresolved`).color("warning"),
         pr.author && text(pr.author).flex_shrink_0().text_size(11).text_color("faint"),
-      ]))),
+      ]),
+      ...approvalsOf(page.approvals.get(pullKey(pr))),
+    ])), page.unread && text(`Can't read who approved them: ${page.unread}`).text_size(11).text_color("warning").line_clamp(3)]),
   ].filter(Boolean) as Child[];
   return v_flex().id(`brief:${brief.ref ?? ""}`).flex_1().min_h(0).overflow_y_scroll().px(12).pt(4).pb(16).gap(16).children([
+    ...page.waiting,
     !page.titled && heading(brief),
     ...sections,
     !brief.review && !brief.opportunity && !brief.signal && !some(brief.proposals) &&
       quiet("No Opportunity or Proposal is linked to this, so the pipeline has no problem, quotes or pitch for it."),
     brief.note && quiet(brief.note),
   ]);
+}
+
+function approvalsOf(found: Approvals | undefined): Child[] {
+  if (!found) return [];
+  const line = (name: string, color: "success" | "error" | "warning" | "muted", said: string) =>
+    h_flex().pl(8).gap(6).min_w(0).children([
+      icon(name).w(12).h(12).flex_shrink_0().text_color(color),
+      text(said).min_w(0).truncate().text_size(11).text_color("muted").tooltip(said),
+    ]);
+  const { given, asked, needed } = found;
+  return [
+    ...given.map(({ who, approved, old }) => approved
+      ? line("check", old ? "warning" : "success", `${who} approved${old ? ", before the newest commits" : ""}`)
+      : line("comment", "error", `${who} asked for changes${old ? ", before the newest commits" : ""}`)),
+    some(asked) && line("eye", "muted", `Waiting for ${asked.join(", ")}`),
+    needed ? line("eye", "warning", "Needs an approval to merge") : !given.length && !asked.length && line("eye", "muted", "No review yet"),
+  ];
 }
 
 function heading({ issue, item, proposals, signal, picked_up_by }: Brief) {
@@ -167,7 +193,7 @@ function question(page: BriefPage, q: Question) {
     q.context && quiet(q.context),
     q.options && quiet(`Options: ${q.options}`),
     sent && text(`“${sent.text}”`).text_size(12).text_color("muted"),
-    waiting && text("Waiting for your approval in Today").text_size(11).text_color("warning"),
+    waiting && text("Waiting for your approval").text_size(11).text_color("warning"),
     sent?.state === "done" && text("Answered").text_size(11).text_color("success"),
     (sent?.state === "denied" || sent?.state === "failed") && text(sent.said || "Not sent").text_size(11).text_color("warning"),
     open && v_flex().gap(6).children([
@@ -184,7 +210,7 @@ function question(page: BriefPage, q: Question) {
   ]);
 }
 
-function section(title: string, body: Child[]) {
+export function section(title: string, body: Child[]) {
   return v_flex().gap(6).children([text(title).text_size(11).font_medium().text_color("muted"), ...body]);
 }
 
