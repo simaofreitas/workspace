@@ -94,7 +94,10 @@ enum Command {
         command: PipelineCommand,
     },
     /// Run the daemon in the foreground. Other commands start it in the background when needed.
-    Daemon,
+    Daemon {
+        #[command(subcommand)]
+        command: Option<DaemonCommand>,
+    },
     /// The MCP server agents get as `workbench`. The daemon starts it; you don't need to.
     #[command(hide = true)]
     Mcp {
@@ -103,6 +106,14 @@ enum Command {
         #[arg(long)]
         session: String,
     },
+}
+
+#[derive(Subcommand)]
+enum DaemonCommand {
+    /// Start the daemon when you log in, and again if it stops (macOS: a launchd agent).
+    Install,
+    /// Stop starting it at login, and stop the one launchd runs.
+    Uninstall,
 }
 
 #[derive(Subcommand)]
@@ -152,7 +163,25 @@ async fn main() -> Result<()> {
         }
         return Ok(());
     }
-    if let Command::Daemon = cli.command {
+    if let Command::Daemon {
+        command: Some(command),
+    } = &cli.command
+    {
+        return match command {
+            DaemonCommand::Install => install_daemon(&config).await,
+            DaemonCommand::Uninstall => {
+                if workbench::launchd::uninstall()? {
+                    println!(
+                        "The daemon won't start at login any more, and the one launchd ran has stopped."
+                    );
+                } else {
+                    println!("The daemon wasn't set to start at login.");
+                }
+                Ok(())
+            }
+        };
+    }
+    if let Command::Daemon { command: None } = cli.command {
         tracing_subscriber::fmt()
             .with_env_filter(
                 tracing_subscriber::EnvFilter::try_from_default_env()
@@ -267,9 +296,55 @@ async fn main() -> Result<()> {
             }
             PipelineCommand::Login { .. } | PipelineCommand::Logout => unreachable!(),
         },
-        Command::Daemon | Command::Mcp { .. } => unreachable!(),
+        Command::Daemon { .. } | Command::Mcp { .. } => unreachable!(),
     }
     Ok(())
+}
+
+async fn install_daemon(config: &Config) -> Result<()> {
+    let wb = std::env::current_exe()?.canonicalize()?;
+    let log = config.log_path();
+    let mut env = vec![("HOME".to_string(), home_dir()?)];
+    for key in ["PATH", "WB_HOME"] {
+        if let Ok(value) = std::env::var(key) {
+            env.push((key.to_string(), value));
+        }
+    }
+    let daemon = Daemon::new(config);
+    let already_up = daemon.is_up().await;
+    let path = workbench::launchd::install(&workbench::launchd::Agent {
+        wb: &wb,
+        log: &log,
+        env,
+    })?;
+    println!("The daemon now starts when you log in, and again if it stops.");
+    println!("  agent: {}", path.display());
+    println!("  runs:  {} daemon", wb.display());
+    println!("  log:   {}", log.display());
+    if wb.components().any(|part| part.as_os_str() == "target") {
+        println!(
+            "Note: this is a build in target/. Install it (cargo install --path crates/workbench) and run this again, or a rebuild changes what starts at login."
+        );
+    }
+    if already_up {
+        println!(
+            "A daemon is already running, so it keeps going; launchd's takes over when it stops (or at your next login)."
+        );
+    } else {
+        for _ in 0..50 {
+            if daemon.is_up().await {
+                println!("It's running now.");
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        println!("It hasn't answered yet; see the log if it doesn't.");
+    }
+    Ok(())
+}
+
+fn home_dir() -> Result<String> {
+    Ok(std::env::var("HOME")?)
 }
 
 async fn show(daemon: &Daemon, id: &str) -> Result<()> {
