@@ -3,7 +3,7 @@ import {
   storage,
 } from "sc";
 import { decide, loadToday, type Group, type Item, type Loaded } from "./today";
-import { loadThreads, openThread, refine, resumeThread, startThread, sync, threadOf, type Project } from "./threads";
+import { loadThreads, openThread, refine, resumeThread, startThread, sync, threadOf, type App, type Project } from "./threads";
 
 const GROUPS: { key: Group; title: string }[] = [
   { key: "waiting", title: "Waiting on you" },
@@ -16,11 +16,14 @@ const KINDS: Record<string, { label: string; color: "info" | "accent" | "warning
   pull_request: { label: "Review", color: "accent" },
   proposal: { label: "Proposal", color: "warning" },
   signal: { label: "Signal", color: "error" },
+  pipeline_write: { label: "Write", color: "warning" },
 };
 
 // `list()` needs every row, group titles included, to be the same height.
 const ROW = 42;
 const WIDE = 600;
+// A write can carry a whole HTML page.
+const LONGEST_DETAIL = 20_000;
 
 type Ask = "approve" | "request_changes" | "refine";
 
@@ -29,7 +32,7 @@ const ASKS: Record<Ask, { label: string; placeholder: string; busy: string; done
   request_changes: { label: "Request changes", placeholder: "What should change?", busy: "Sending", done: "Changes requested", needsNote: true },
   refine: { label: "Refine", placeholder: "What should the agent refine?", busy: "Sending", done: "Sent to the agent", needsNote: true },
 };
-const DECIDABLE = ["proposal", "pull_request"];
+const DECIDABLE = ["proposal", "pull_request", "pipeline_write"];
 
 type Outcome = { state: "busy" | "done" | "failed"; text: string };
 type Row = { header: string; count: number } | { item: Item };
@@ -174,15 +177,17 @@ export default class Today extends View {
     }
   }
 
+  app: App = { run: (c, a) => this.run(c, a), exec: (p, a, o) => this.exec(p, a, o) };
+
   start(item: Item, project: Project) {
     const sample = !!this.loaded?.sample;
     return this.act(item, `Starting in ${project.name}`, `Started in ${project.name}`, () =>
-      startThread((c, a) => this.run(c, a), item, sample, project));
+      startThread(this.app, item, sample, project));
   }
 
   resume(item: Item) {
     const sample = !!this.loaded?.sample;
-    return this.act(item, "Sending the brief", "Started", () => resumeThread((c, a) => this.run(c, a), item, sample));
+    return this.act(item, "Sending the brief", "Started", () => resumeThread(this.app, item, sample));
   }
 
   async openThread(item: Item) {
@@ -200,12 +205,13 @@ export default class Today extends View {
     if (!ask || (ASKS[ask].needsNote && !note)) return;
     const sample = !!this.loaded?.sample;
     const worked = await this.act(item, ASKS[ask].busy, ASKS[ask].done, async () => {
-      if (ask === "refine") return refine((c, a) => this.run(c, a), item, sample, note);
+      if (ask === "refine") return refine(this.app, item, sample, note);
       if (sample) throw new Error("Not sent: this is sample data");
       return decide((url, options) => this.fetch(url, options), item, ask, note);
     });
     // A failed note stays in the box, to send again.
     if (worked && this.selected === item.id) this.stopAsking();
+    if (worked && ask !== "refine") this.refresh();
     this.notify();
   }
 
@@ -303,12 +309,14 @@ export default class Today extends View {
         ]),
         this.actions(item),
         // Keyed by item, so each one opens scrolled to its top.
-        div().id(`detail:${item.id}`).flex_1().min_h(0).overflow_y_scroll().px(12).pb(12).child(markdown(item.detail)),
+        div().id(`detail:${item.id}`).flex_1().min_h(0).overflow_y_scroll().px(12).pb(12).child(markdown(shown(item.detail))),
       ]);
   }
 
   actions(item: Item) {
     const thread = threadOf(item);
+    // A write is already an agent's work: there is nothing to start or refine, only to send or not.
+    const write = item.kind === "pipeline_write";
     const outcome = outcomes.get(item.id);
     const busy = outcome?.state === "busy";
     const ask = (key: Ask) =>
@@ -319,13 +327,13 @@ export default class Today extends View {
           ? [
               ask("approve").variant("primary"),
               ask("request_changes"),
-              ask("refine").disabled(busy || !thread?.agent)
+              !write && ask("refine").disabled(busy || !thread?.agent)
                 .tooltip(thread?.agent ? "Send the agent a note" : "Start a thread first: Refine messages its agent"),
             ]
           : []),
         thread && !thread.agent && button("Send the brief").id("resume").icon("send").disabled(busy)
           .tooltip("The worktree is ready, but its agent hasn't had the brief").on_click(() => { this.resume(item); }),
-        thread
+        write ? null : thread
           ? button("Open thread").id("thread").icon("arrow-up-right").on_click(() => { this.openThread(item); })
           : button("Start thread").id("start").icon("play").disabled(busy || this.projects.length === 0)
               .tooltip("Plan this with an agent in a new worktree")
@@ -372,6 +380,11 @@ export default class Today extends View {
     return text(said).flex_shrink_0().px(12).py(6).border_t(1).border_color("separator")
       .text_size(11).text_color(this.error ? "warning" : "faint").truncate().tooltip(this.error || said);
   }
+}
+
+function shown(detail: string): string {
+  if (detail.length <= LONGEST_DETAIL) return detail;
+  return `**Only the first ${LONGEST_DETAIL} of ${detail.length} characters are shown.**\n\n${detail.slice(0, LONGEST_DETAIL)}`;
 }
 
 /** The sidebar's compact age: "6m", "2h", "3d", "2w". */
