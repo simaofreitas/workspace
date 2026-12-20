@@ -1,5 +1,5 @@
-import { badge, button, div, h_flex, icon_button, input, markdown, openUrl, spinner, text, v_flex } from "sc";
-import type { Answer, Brief, Question, Signal } from "./brief";
+import { badge, button, div, h_flex, icon, icon_button, input, markdown, openUrl, spinner, text, v_flex } from "sc";
+import type { Answer, Brief, Finding, Question, Signal } from "./brief";
 
 type Child = ReturnType<typeof div> | null | false | undefined | "";
 
@@ -8,6 +8,8 @@ const PITCH = 600;
 
 export type BriefPage = {
   brief: Brief;
+  /** The title already shows above the page. */
+  titled: boolean;
   answers: Record<string, Answer>;
   /** The question being answered, and the text so far. */
   answering: string | null;
@@ -25,6 +27,7 @@ export type BriefPage = {
 export function briefPage(page: BriefPage) {
   const { brief } = page;
   const sections = [
+    ...review(page),
     problem(brief),
     customers(brief),
     ...(brief.proposals ?? []).map((proposal, i) => {
@@ -46,16 +49,20 @@ export function briefPage(page: BriefPage) {
     some(brief.decisions) && section("Decided", brief.decisions!.map((d, i) =>
       v_flex().gap(2).children([link(`decision:${i}`, d.decision, d.url), d.why && quiet(d.why)]))),
     some(brief.pull_requests) && section("Open pull requests", brief.pull_requests!.map((pr) =>
-      h_flex().gap(6).min_w(0).children([
+      h_flex().flex_wrap().gap(6).min_w(0).children([
         link(`pr:${pr.repo}#${pr.number}`, `${pr.repo}#${pr.number}`, pr.url),
-        pr.draft && badge("Draft").flex_shrink_0(),
+        pr.draft && badge("Draft"),
+        some(pr.failing_checks) && badge(`${pr.failing_checks!.length} failing`).color("error"),
+        pr.conflicts && badge("Conflicts").color("error"),
+        pr.behind_main && badge("Behind main"),
+        some(pr.unresolved) && badge(`${pr.unresolved!.length} unresolved`).color("warning"),
         pr.author && text(pr.author).flex_shrink_0().text_size(11).text_color("faint"),
       ]))),
   ].filter(Boolean) as Child[];
   return v_flex().id(`brief:${brief.ref ?? ""}`).flex_1().min_h(0).overflow_y_scroll().px(12).pt(4).pb(16).gap(16).children([
-    heading(brief),
+    !page.titled && heading(brief),
     ...sections,
-    !brief.opportunity && !brief.signal && !some(brief.proposals) &&
+    !brief.review && !brief.opportunity && !brief.signal && !some(brief.proposals) &&
       quiet("No Opportunity or Proposal is linked to this, so the pipeline has no problem, quotes or pitch for it."),
     brief.note && quiet(brief.note),
   ]);
@@ -72,6 +79,41 @@ function heading({ issue, item, proposals, signal, picked_up_by }: Brief) {
       issue.priority && badge(issue.priority),
     ]),
     picked_up_by?.email && text(`Picked up by ${picked_up_by.email}`).text_size(11).text_color("warning"),
+  ]);
+}
+
+function review({ brief: { review }, whole, toggle }: BriefPage): Child[] {
+  if (!review) return [];
+  const steps = (review.checklist ?? []).filter((step) => !step.done);
+  return [
+    section("Review", [
+      review.verdict && markdown(`**${review.verdict}**`),
+      h_flex().flex_wrap().gap(6).children([
+        review.risk_level && badge(`${review.risk_level} risk`).color(SEVERITY[review.risk_level] ?? "info"),
+        review.stale && badge("Before the newest commits").color("warning"),
+      ]),
+      review.summary && markdown(review.summary),
+    ]),
+    some(review.findings) && section("Findings", review.findings!.map((f, i) => finding(f, `finding:${i}`, whole, toggle))),
+    some(review.questions) && section("The reviewer asks", review.questions!.map((q) => markdown(`- ${q}`))),
+    !!steps.length && section("Still to check", steps.map((step) =>
+      v_flex().gap(2).children([markdown(`- ${step.item}`), step.note && v_flex().pl(12).child(quiet(step.note))]))),
+  ];
+}
+
+const SEVERITY: Record<string, "error" | "warning" | "info"> = { Critical: "error", High: "error", Medium: "warning", Low: "info" };
+
+function finding(f: Finding, id: string, whole: Set<string>, toggle: (id: string) => void) {
+  const open = whole.has(id);
+  const where = f.file ? `${f.file}${f.line ? `:${f.line}` : ""}` : "";
+  return v_flex().gap(4).children([
+    h_flex().id(id).items_start().gap(6).cursor_pointer().on_click(() => toggle(id)).children([
+      icon(open ? "chevron-down" : "chevron-right").flex_shrink_0().w(12).h(12).mt(3).text_color("faint"),
+      v_flex().flex_1().min_w(0).child(markdown(f.title)),
+      f.severity && badge(f.severity).color(SEVERITY[f.severity] ?? "info").flex_shrink_0(),
+    ]),
+    where && text(where).pl(18).text_size(11).font_mono().text_color("faint").truncate().tooltip(where),
+    open && v_flex().pl(18).gap(6).children([f.detail && markdown(f.detail), f.fix && markdown(`**Fix:** ${f.fix}`)]),
   ]);
 }
 

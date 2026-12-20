@@ -46,6 +46,7 @@ type Saved = { loaded: Loaded | null; selected: string | null; page?: Page };
 const views = new Set<Today>();
 const outcomes = new Map<string, Outcome>();
 const briefs = new Map<string, { brief: Brief; at: number }>();
+const briefErrors = new Map<string, string>();
 
 export default class Today extends View {
   loaded: Loaded | null = null;
@@ -60,13 +61,13 @@ export default class Today extends View {
   chat: Chat | null = null;
   /** The work whose brief shows: the selected chat's, or a thread's just started until another chat is selected. */
   about: string | null = null;
-  briefError = "";
   answers: Record<string, Answer> = {};
   answering: string | null = null;
   answerDraft = "";
   answerProblem = "";
   sending = false;
   whole = new Set<string>();
+  settling = 0;
 
   drawn = "";
   inFlight: Promise<void> | null = null;
@@ -125,7 +126,6 @@ export default class Today extends View {
   showWork(ref: string | null) {
     if (ref === this.about) return;
     this.about = ref;
-    this.briefError = "";
     this.stopAnswering();
     this.notify();
     if (this.page === "brief") this.readBrief();
@@ -133,16 +133,22 @@ export default class Today extends View {
 
   turnTo(page: Page) {
     this.page = page;
+    this.stopAnswering();
     this.saveSoon();
     this.notify();
-    if (page === "brief") {
-      this.readProjects();
-      this.readBrief();
-    }
+    if (page === "brief") this.readProjects();
+    this.readBrief();
+  }
+
+  /** The work whose brief is on screen: the selected chat's, or in Today the selected item's. */
+  showing(): string | null {
+    if (this.page === "brief") return this.about;
+    const row = this.rows[this.selectedIndex()];
+    return row && "item" in row && row.item.kind !== "pipeline_write" && !this.loaded?.sample ? row.item.id : null;
   }
 
   async readBrief(again = false) {
-    const ref = this.about;
+    const ref = this.showing();
     if (!ref) return;
     const kept = briefs.get(ref);
     try {
@@ -150,12 +156,18 @@ export default class Today extends View {
         briefs.set(ref, { brief: await loadBrief((u, o) => this.fetch(u, o), ref), at: Date.now() });
       }
       if (briefs.get(ref)?.brief.open_questions?.length) this.answers = await loadAnswers((u, o) => this.fetch(u, o));
-      if (ref === this.about) this.briefError = "";
+      briefErrors.delete(ref);
     } catch (e) {
-      if (ref === this.about) this.briefError = e instanceof Error ? e.message : String(e);
+      briefErrors.set(ref, e instanceof Error ? e.message : String(e));
       console.log(`workbench: brief for ${ref}: ${e}`);
     }
     this.notify();
+  }
+
+  /** Arrowing down the list passes many items; only the one it stops on is read. */
+  readBriefSoon() {
+    if (this.settling) this.clearTimeout(this.settling);
+    this.settling = this.setTimeout(() => { this.settling = 0; this.readBrief(); }, 250);
   }
 
   stopAnswering() {
@@ -190,8 +202,7 @@ export default class Today extends View {
   ask(): Promise<void> {
     this.asked = true;
     this.notify();
-    const brief = this.page === "brief" ? this.readBrief(true) : null;
-    return Promise.all([this.refresh(), brief]).then(() => {}).finally(() => { this.asked = false; this.notify(); });
+    return Promise.all([this.refresh(), this.readBrief(true)]).then(() => {}).finally(() => { this.asked = false; this.notify(); });
   }
 
   /** One read at a time; a request during a read runs once more after it. */
@@ -215,7 +226,7 @@ export default class Today extends View {
         console.log(`workbench: ${this.error}`);
       }
     } while (this.again);
-    if (this.page === "brief") await this.readBrief();
+    this.readBrief();
   }
 
   show(loaded: Loaded) {
@@ -236,9 +247,13 @@ export default class Today extends View {
     const step = index < from ? -1 : 1;
     const row = [this.rows[index], this.rows[index + step], this.rows[index - step]].find((r) => r && "item" in r);
     if (!row || "header" in row) return;
-    if (row.item.id !== this.selected) this.stopAsking();
+    if (row.item.id !== this.selected) {
+      this.stopAsking();
+      this.stopAnswering();
+    }
     this.selected = row.item.id;
     this.saveSoon();
+    this.readBriefSoon();
   }
 
   stopAsking() {
@@ -389,6 +404,8 @@ export default class Today extends View {
 
   detail(item: Item, wide: boolean) {
     const { url } = item;
+    const brief = this.showing() ? briefs.get(item.id)?.brief : null;
+    const failed = briefErrors.get(item.id);
     return v_flex()
       .when(wide, (el) => el.w("55%").h_full().border_l(1))
       .when(!wide, (el) => el.w_full().h("55%").border_t(1))
@@ -403,8 +420,15 @@ export default class Today extends View {
             .on_click(() => { this.selected = null; this.stopAsking(); this.saveSoon(); }),
         ]),
         this.actions(item),
-        // Keyed by item, so each one opens scrolled to its top.
-        div().id(`detail:${item.id}`).flex_1().min_h(0).overflow_y_scroll().px(12).pb(12).child(markdown(shown(item.detail))),
+        // Today's own summary stands in until the brief is read. Keyed by item, so each opens scrolled to its top.
+        brief
+          ? this.drawBrief(brief, true)
+          : v_flex().id(`detail:${item.id}`).flex_1().min_h(0).overflow_y_scroll().px(12).pb(12).gap(8).children([
+              markdown(shown(item.detail)),
+              this.showing() && (failed
+                ? text(`Can't read the brief: ${failed}`).text_size(11).text_color("warning")
+                : h_flex().gap(6).children([spinner(), text("Reading the brief").text_size(11).text_color("faint")])),
+            ]),
       ]);
   }
 
@@ -463,11 +487,17 @@ export default class Today extends View {
     const brief = this.about ? briefs.get(this.about)?.brief : null;
     if (!brief) {
       if (!this.about) return blank("book", "No brief for this chat", "It isn't a Workbench thread, and its worktree has no linked issue or pull request");
-      if (this.briefError) return blank("circle-alert", "Can't read the brief", this.briefError);
+      const failed = briefErrors.get(this.about);
+      if (failed) return blank("circle-alert", "Can't read the brief", failed);
       return v_flex().flex_1().items_center().justify_center().child(spinner());
     }
+    return this.drawBrief(brief, false);
+  }
+
+  drawBrief(brief: Brief, titled: boolean) {
     return briefPage({
       brief,
+      titled,
       answers: this.answers,
       answering: this.answering,
       draft: this.answerDraft,
@@ -490,8 +520,8 @@ export default class Today extends View {
 
   note() {
     if (this.page === "brief") {
-      const stale = this.briefError && this.about && briefs.has(this.about);
-      return stale ? this.footer("Couldn't refresh. Showing the last brief.", this.briefError) : null;
+      const stale = this.about && briefs.has(this.about) && briefErrors.get(this.about);
+      return stale ? this.footer("Couldn't refresh. Showing the last brief.", stale) : null;
     }
     const said = this.error
       ? this.rows.length > 0 ? "Couldn't refresh. Showing the last update." : "Is the workbench daemon running?"

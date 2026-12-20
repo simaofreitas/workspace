@@ -7,7 +7,14 @@ export type Signal = {
 };
 export type Proposal = { ref?: string; name: string; status?: Text; url?: Text; body?: Text };
 export type Question = { id: string; question: string; context?: Text; options?: Text; blocking?: boolean };
+export type Finding = { title: string; severity?: Text; file?: Text; line?: number | null; detail?: Text; fix?: Text };
+/** The reviewer agent's review of a change. */
+export type Review = {
+  verdict?: Text; summary?: Text; risk_level?: Text; stale?: boolean;
+  findings?: Finding[]; questions?: string[]; checklist?: { item: string; done?: boolean; note?: Text }[];
+};
 export type Brief = {
+  review?: Review | null;
   ref?: string;
   item?: { kind: string; value: string };
   issue?: { identifier: string; title?: Text; url?: Text; state?: Text; priority?: Text } | null;
@@ -18,7 +25,10 @@ export type Brief = {
   designs?: { title?: Text; url?: Text }[];
   open_questions?: Question[];
   decisions?: { decision: string; why?: Text; url?: Text }[];
-  pull_requests?: { repo: string; number: number; url?: Text; author?: Text; draft?: boolean }[];
+  pull_requests?: {
+    repo: string; number: number; url?: Text; author?: Text; draft?: boolean;
+    failing_checks?: unknown[]; conflicts?: boolean; behind_main?: boolean; unresolved?: unknown[];
+  }[];
   picked_up_by?: { email?: Text } | null;
   can_answer_questions?: boolean;
   note?: Text;
