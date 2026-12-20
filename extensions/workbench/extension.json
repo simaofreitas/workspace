@@ -1,12 +1,15 @@
 {
   "id": "workbench",
   "name": "Workbench",
-  "description": "What's waiting on you, running and new today, the agents on it, and the brief for each chat",
+  "description": "What's waiting on you, running and new today, the agents on it, the brief for each chat, and your stacks of pull requests",
   "icon": "inbox",
   "opens": "sidebar",
   "permissions": ["app.read", "app.ui", "app.write", "agents", "exec", "storage", "network"],
   "commands": [
     { "id": "refresh", "title": "Workbench: Refresh" },
-    { "id": "brief", "title": "Workbench: Show brief" }
+    { "id": "brief", "title": "Workbench: Show brief" },
+    { "id": "restack", "title": "Workbench: Restack" },
+    { "id": "submit", "title": "Workbench: Submit stack" },
+    { "id": "sync", "title": "Workbench: Sync stacks" }
   ]
 }

@@ -4,6 +4,7 @@ import {
 } from "sc";
 import { answer, loadAnswers, loadBrief, type Answer, type Brief, type Question } from "./brief";
 import { briefPage } from "./brief_page";
+import { Stacks } from "./stacks_page";
 import { decide, loadToday, type Group, type Item, type Loaded } from "./today";
 import { loadThreads, openThread, refine, resumeThread, startThread, sync, threadOf, type App, type Chat, type Project } from "./threads";
 
@@ -40,11 +41,12 @@ const DECIDABLE = ["proposal", "pull_request", "pipeline_write"];
 
 type Outcome = { state: "busy" | "done" | "failed"; text: string };
 type Row = { header: string; count: number } | { item: Item };
-type Page = "today" | "brief";
+type Page = "today" | "brief" | "stacks";
 type Saved = { loaded: Loaded | null; selected: string | null; page?: Page };
 
 // Shared by every open copy, so two of them can't act on the same item at once.
 const views = new Set<Today>();
+const stacks = new Stacks(() => { for (const view of views) view.notify(); });
 const outcomes = new Map<string, Outcome>();
 const briefs = new Map<string, { brief: Brief; at: number }>();
 const briefErrors = new Map<string, string>();
@@ -82,18 +84,24 @@ export default class Today extends View {
     const [saved] = await Promise.all([
       storage.get("today").catch(() => null) as Promise<Saved | null>,
       loadThreads().then(() => this.readProjects()),
+      stacks.restore(),
     ]);
     if (saved?.loaded) this.show(saved.loaded);
     this.selected = saved?.selected ?? null;
     this.page = props?.page ?? saved?.page ?? "today";
+    if (this.page === "stacks") stacks.refresh();
 
     this.on("issues", () => this.schedule());
     this.on("agents", () => this.schedule());
     this.on("worktrees", () => { this.readProjects(); });
     // The core's own changes raise no app event, so the tick that updates ages also reads again.
-    this.setInterval(() => { this.notify(); this.refresh(); }, 60_000);
+    this.setInterval(() => {
+      this.notify();
+      this.refresh();
+      if (this.page === "stacks") stacks.refresh();
+    }, 60_000);
     // Super has no event for another chat being selected.
-    this.setInterval(() => { if (this.page === "brief") this.readProjects(); }, 3_000);
+    this.setInterval(() => { if (this.page !== "today") this.readProjects(); }, 3_000);
 
     const first = this.refresh();
     if (!this.loaded) await first;
@@ -121,6 +129,7 @@ export default class Today extends View {
     const moved = chat?.key !== this.chat?.key;
     if (!moved && chat?.ref === this.chat?.ref) return;
     this.chat = chat;
+    if (this.page === "stacks") this.notify();
     this.showWork(chat?.ref ?? null);
   }
 
@@ -137,12 +146,14 @@ export default class Today extends View {
     this.stopAnswering();
     this.saveSoon();
     this.notify();
-    if (page === "brief") this.readProjects();
-    this.readBrief();
+    if (page !== "today") this.readProjects();
+    if (page === "stacks") stacks.refresh();
+    else this.readBrief();
   }
 
   /** The work whose brief is on screen: the selected chat's, or in Today the selected item's. */
   showing(): string | null {
+    if (this.page === "stacks") return null;
     if (this.page === "brief") return this.about;
     const row = this.rows[this.selectedIndex()];
     return row && "item" in row && row.item.kind !== "pipeline_write" && !this.loaded?.sample ? row.item.id : null;
@@ -203,7 +214,7 @@ export default class Today extends View {
   ask(): Promise<void> {
     this.asked = true;
     this.notify();
-    return Promise.all([this.refresh(), this.readBrief(true)]).then(() => {}).finally(() => { this.asked = false; this.notify(); });
+    return Promise.all([this.refresh(), this.page === "stacks" ? stacks.refresh(true) : this.readBrief(true)]).then(() => {}).finally(() => { this.asked = false; this.notify(); });
   }
 
   /** One read at a time; a request during a read runs once more after it. */
@@ -344,7 +355,9 @@ export default class Today extends View {
     const wide = this.context.placement !== "sidebar" && this.context.width >= WIDE;
     return v_flex().size_full().children([
       this.header(),
-      this.page === "brief"
+      this.page === "stacks"
+        ? stacks.draw(this.chat?.path ?? null)
+        : this.page === "brief"
         ? this.brief()
         : this.rows.length === 0
         ? this.empty()
@@ -358,7 +371,7 @@ export default class Today extends View {
 
   header() {
     return h_flex().flex_shrink_0().px(12).py(6).gap(6).children([
-      segmented([{ value: "today", label: "Today" }, { value: "brief", label: "Brief" }]).id("page").value(this.page)
+      segmented([{ value: "today", label: "Today" }, { value: "brief", label: "Brief" }, { value: "stacks", label: "Stacks" }]).id("page").value(this.page)
         .on_change(({ value }) => this.turnTo(value as Page)),
       div().flex_1(),
       this.asked && spinner(),
@@ -521,6 +534,7 @@ export default class Today extends View {
   }
 
   note() {
+    if (this.page === "stacks") return null;
     if (this.page === "brief") {
       const stale = this.about && briefs.has(this.about) && briefErrors.get(this.about);
       return stale ? this.footer("Couldn't refresh. Showing the last brief.", stale) : null;
@@ -580,6 +594,12 @@ export async function onCommand(id: string) {
   if (id === "brief") {
     for (const view of views) view.turnTo("brief");
     await open("sidebar", { page: "brief" });
+    return;
+  }
+  if (id === "restack" || id === "submit" || id === "sync") {
+    for (const view of views) view.turnTo("stacks");
+    await open("sidebar", { page: "stacks" });
+    await stacks.command(id);
     return;
   }
   if (id !== "refresh") return;

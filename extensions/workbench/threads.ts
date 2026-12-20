@@ -3,7 +3,7 @@ import { storage } from "sc";
 import { routeThroughCore, type Exec } from "./pipeline";
 import type { Item } from "./today";
 
-type Run = (command: string, args?: Record<string, unknown>) => Promise<any>;
+export type Run = (command: string, args?: Record<string, unknown>) => Promise<any>;
 export type App = { run: Run; exec: Exec };
 
 export type Project = { id: string; workspaceId: string; name: string };
@@ -11,11 +11,15 @@ export type Project = { id: string; workspaceId: string; name: string };
 export type Thread = { worktree: string; agent: string | null };
 
 type Agent = { stable_target_id: string; current_selector?: string; provider_key?: string; label?: string; ui: string; state: string };
-type Worktree = {
+export type Worktree = {
   id: string;
   project_id: string;
   worktree: string;
+  title: string;
   path: string;
+  branch: string | null;
+  is_primary: boolean;
+  agent_status: string;
   pr: { number: number; url: string } | null;
   issue_key?: string;
   selected: boolean;
@@ -23,7 +27,7 @@ type Worktree = {
   workspaceId: string;
 };
 /** The chat selected in the app. `ref` is the work it is about, when that is known. */
-export type Chat = { key: string; ref: string | null };
+export type Chat = { key: string; path: string; ref: string | null };
 
 const KEY = "threads";
 let threads: Record<string, Thread> = {};
@@ -69,10 +73,10 @@ async function chatIn(run: Run, worktree: Worktree): Promise<Chat> {
     ref = here.find((id) => threads[id].agent === active?.stable_target_id) ?? ref;
   }
   // A chat Workbench didn't start is about the issue or pull request its worktree is linked to.
-  return { key, ref: ref ?? (worktree.issue_key ? `linear:${worktree.issue_key}` : worktree.pr?.url ?? null) };
+  return { key, path: worktree.path, ref: ref ?? (worktree.issue_key ? `linear:${worktree.issue_key}` : worktree.pr?.url ?? null) };
 }
 
-async function read(run: Run): Promise<{ projects: Project[]; worktrees: Worktree[] }> {
+export async function read(run: Run): Promise<{ projects: Project[]; worktrees: Worktree[] }> {
   const { workspaces } = await run("list_workspaces");
   const projects = new Map<string, Project>();
   const worktrees: Worktree[] = [];
@@ -176,7 +180,6 @@ async function message(app: App, worktree: string, agent: string, prompt: string
   if (!targets?.[0]?.ok) throw new Error(targets?.[0]?.error?.message ?? "The agent didn't take the message");
 }
 
-/** Selects the thread's worktree. Never `open_worktree`: for a path that is gone, it makes an empty workspace. */
 export async function openThread(run: Run, item: Item): Promise<void> {
   const thread = threadOf(item);
   const found = thread && (await read(run)).worktrees.find((w) => w.path === thread.worktree);
@@ -184,7 +187,11 @@ export async function openThread(run: Run, item: Item): Promise<void> {
     await remember(item, null);
     throw new Error("Its worktree is gone. Start a new thread.");
   }
-  const { project_id, worktree, workspaceId } = found;
+  await select(run, found);
+}
+
+/** Never `open_worktree`: for a path that is gone, it makes an empty workspace. */
+export async function select(run: Run, { project_id, worktree, workspaceId }: Worktree): Promise<void> {
   await run("select_worktree_item", { request: { project_id, worktree, workspace_id: workspaceId, activate: true } });
 }
 
