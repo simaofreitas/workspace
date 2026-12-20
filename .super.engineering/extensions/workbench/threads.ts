@@ -10,15 +10,20 @@ export type Project = { id: string; workspaceId: string; name: string };
 /** `agent` is null until it has been sent the brief. */
 export type Thread = { worktree: string; agent: string | null };
 
-type Agent = { stable_target_id: string; provider_key?: string; label?: string; ui: string; state: string };
+type Agent = { stable_target_id: string; current_selector?: string; provider_key?: string; label?: string; ui: string; state: string };
 type Worktree = {
   id: string;
   project_id: string;
   worktree: string;
   path: string;
-  pr: { number: number } | null;
+  pr: { number: number; url: string } | null;
+  issue_key?: string;
+  selected: boolean;
+  sessions: { is_active: boolean; tab_index: number }[];
   workspaceId: string;
 };
+/** The chat selected in the app. `ref` is the work it is about, when that is known. */
+export type Chat = { key: string; ref: string | null };
 
 const KEY = "threads";
 let threads: Record<string, Thread> = {};
@@ -37,8 +42,11 @@ async function remember(item: Item, thread: Thread | null) {
   await storage.set(KEY, threads);
 }
 
-/** The projects a thread can start in, and the ids of items whose thread was dropped because its worktree is gone. */
-export async function sync(run: Run): Promise<{ projects: Project[]; dropped: string[] }> {
+/**
+ * The projects a thread can start in, the ids of items whose thread was dropped because its worktree is gone, and the
+ * selected chat.
+ */
+export async function sync(run: Run): Promise<{ projects: Project[]; dropped: string[]; chat: Chat | null }> {
   const { projects, worktrees } = await read(run);
   const paths = new Set(worktrees.map((w) => w.path));
   // No worktrees at all means Super is still loading, not that every one was deleted.
@@ -47,7 +55,21 @@ export async function sync(run: Run): Promise<{ projects: Project[]; dropped: st
     for (const id of dropped) delete threads[id];
     await storage.set(KEY, threads);
   }
-  return { projects, dropped };
+  const selected = worktrees.find((w) => w.selected);
+  return { projects, dropped, chat: selected ? await chatIn(run, selected) : null };
+}
+
+async function chatIn(run: Run, worktree: Worktree): Promise<Chat> {
+  const tab = worktree.sessions.find((s) => s.is_active)?.tab_index;
+  const key = `${worktree.path}:${tab ?? ""}`;
+  const here = Object.keys(threads).filter((id) => threads[id].worktree === worktree.path);
+  let ref: string | undefined = here[0];
+  if (here.length > 1 && tab !== undefined) {
+    const active = (await agentsIn(run, worktree.path)).find((a) => a.current_selector?.includes(`tab:${tab + 1}/`));
+    ref = here.find((id) => threads[id].agent === active?.stable_target_id) ?? ref;
+  }
+  // A chat Workbench didn't start is about the issue or pull request its worktree is linked to.
+  return { key, ref: ref ?? (worktree.issue_key ? `linear:${worktree.issue_key}` : worktree.pr?.url ?? null) };
 }
 
 async function read(run: Run): Promise<{ projects: Project[]; worktrees: Worktree[] }> {

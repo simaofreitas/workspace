@@ -1,5 +1,7 @@
 // How an agent reaches the product pipeline: only through the workbench core, which holds its writes for approval.
 
+import { CORE } from "./core";
+
 export type Exec = (
   program: string,
   args?: string[],
@@ -12,7 +14,7 @@ const SETTINGS = ".claude/settings.local.json";
 // Super sets the chat's id in each agent's environment, and Claude fills it in here.
 const SERVER = {
   command: "wb",
-  args: ["mcp", "--url", "http://127.0.0.1:7317", "--session", "super:${SUPER_ENGINEERING_TERMINAL_ID}"],
+  args: ["mcp", "--url", CORE, "--session", "super:${SUPER_ENGINEERING_TERMINAL_ID}"],
 };
 const DIRECT = "mcp__solea-pipeline";
 

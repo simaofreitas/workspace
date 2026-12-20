@@ -1,0 +1,61 @@
+// The pipeline's brief for a piece of work, as the core's GET /pipeline/brief returns it, and answers to its questions.
+import { ask, type Fetch } from "./core";
+
+type Text = string | null | undefined;
+export type Signal = {
+  quote?: Text; summary?: Text; details?: Text; source?: Text; source_link?: Text; speaker_role?: Text; company?: Text; url?: Text;
+};
+export type Proposal = { ref?: string; name: string; status?: Text; url?: Text; body?: Text };
+export type Question = { id: string; question: string; context?: Text; options?: Text; blocking?: boolean };
+export type Brief = {
+  ref?: string;
+  item?: { kind: string; value: string };
+  issue?: { identifier: string; title?: Text; url?: Text; state?: Text; priority?: Text } | null;
+  opportunity?: { name: string; summary?: Text; customers?: number; evidence?: number; url?: Text } | null;
+  signal?: Signal | null;
+  signals?: Signal[];
+  proposals?: Proposal[];
+  designs?: { title?: Text; url?: Text }[];
+  open_questions?: Question[];
+  decisions?: { decision: string; why?: Text; url?: Text }[];
+  pull_requests?: { repo: string; number: number; url?: Text; author?: Text; draft?: boolean }[];
+  picked_up_by?: { email?: Text } | null;
+  can_answer_questions?: boolean;
+  note?: Text;
+};
+
+/** An answer sent for approval, from the core's record of pipeline writes. */
+export type Answer = { state: "pending" | "sent" | "done" | "failed" | "denied"; text: string; said: string };
+
+export async function loadBrief(fetch: Fetch, ref: string): Promise<Brief> {
+  const brief = await ask(fetch, `/pipeline/brief?item=${encodeURIComponent(ref)}`);
+  if (!brief || typeof brief !== "object" || Array.isArray(brief)) throw new Error("the core sent no brief");
+  return brief;
+}
+
+const TOOL = "answer_question";
+
+/** The newest answer to each question, by question id. */
+export async function loadAnswers(fetch: Fetch): Promise<Record<string, Answer>> {
+  const answers: Record<string, Answer> = {};
+  for (const write of await ask(fetch, "/pipeline/writes")) {
+    const id = write.arguments?.question_id;
+    if (write.tool === TOOL && id && !answers[id]) answers[id] = answerOf(write);
+  }
+  return answers;
+}
+
+/** Asks for the answer to go out. The core holds it under Waiting on you until it's approved there. */
+export async function answer(fetch: Fetch, question: Question, text: string): Promise<Answer> {
+  const write = await ask(fetch, "/pipeline/proposed", {
+    from: "super:workbench",
+    tool: TOOL,
+    arguments: { question_id: question.id, question: question.question, answer: text },
+    why: "You wrote this answer in the Brief.",
+  });
+  return answerOf(write);
+}
+
+function answerOf(write: any): Answer {
+  return { state: write.state, text: write.arguments?.answer ?? "", said: write.answer ?? "" };
+}

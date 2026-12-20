@@ -1,4 +1,5 @@
-// The only module that talks to the workbench core.
+// Today, and the person's decisions on it.
+import { ask, CoreError, type Fetch } from "./core";
 import sample from "./fixtures/today";
 
 export type Group = "waiting" | "running" | "new";
@@ -24,37 +25,24 @@ export type Loaded = { today: Today; sample: boolean };
 
 export type Decision = "approve" | "request_changes";
 
-type Options = { method?: string; headers?: Record<string, string>; body?: string };
-type Fetch = (url: string, options?: Options) => Promise<{ status: number; body: string }>;
-
-// The daemon's default port; extensions can't read WB_PORT or ~/.workbench/config.yaml.
-const CORE = "http://127.0.0.1:7317";
 const GROUPS: Group[] = ["waiting", "running", "new"];
 
 /** A 404 means this core has no Today endpoint yet, so the sample stands in. Any other failure throws. */
 export async function loadToday(fetch: Fetch): Promise<Loaded> {
-  const { status, body } = await fetch(`${CORE}/today`);
-  if (status === 404) return { today: parse(sample), sample: true };
-  if (status !== 200) throw new Error(`the core answered ${status}`);
-  return { today: parse(JSON.parse(body)), sample: false };
+  try {
+    return { today: parse(await ask(fetch, "/today")), sample: false };
+  } catch (e) {
+    if (e instanceof CoreError && e.status === 404) return { today: parse(sample), sample: true };
+    throw e;
+  }
 }
 
 /** Sends the person's decision to the core, which writes it to the pipeline and keeps a record. */
 export async function decide(fetch: Fetch, item: Item, decision: Decision, note: string): Promise<void> {
-  const { status, body } = await fetch(`${CORE}/today/decisions`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ item: item.id, decision, note }),
-  });
-  if (status === 404) throw new Error("Not sent: the core can't record decisions yet");
-  if (status !== 200) throw new Error(`Not done: ${reason(body) ?? `the core answered ${status}`}`);
-}
-
-function reason(body: string): string | undefined {
   try {
-    return JSON.parse(body).error;
-  } catch {
-    return undefined;
+    await ask(fetch, "/today/decisions", { item: item.id, decision, note });
+  } catch (e) {
+    throw new Error(`Not done: ${e instanceof Error ? e.message : e}`);
   }
 }
 

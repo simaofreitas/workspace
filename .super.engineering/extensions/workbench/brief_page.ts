@@ -1,0 +1,165 @@
+import { badge, button, div, h_flex, icon_button, input, markdown, openUrl, spinner, text, v_flex } from "sc";
+import type { Answer, Brief, Question, Signal } from "./brief";
+
+type Child = ReturnType<typeof div> | null | false | undefined | "";
+
+const QUOTES = 3;
+const PITCH = 600;
+
+export type BriefPage = {
+  brief: Brief;
+  answers: Record<string, Answer>;
+  /** The question being answered, and the text so far. */
+  answering: string | null;
+  draft: string;
+  sending: boolean;
+  problem: string;
+  whole: Set<string>;
+  start(question: Question): void;
+  type(text: string): void;
+  send(question: Question): void;
+  cancel(): void;
+  toggle(id: string): void;
+};
+
+export function briefPage(page: BriefPage) {
+  const { brief } = page;
+  const sections = [
+    problem(brief),
+    customers(brief),
+    ...(brief.proposals ?? []).map((proposal, i) => {
+      const id = proposal.ref ?? `proposal:${i}`;
+      const body = proposal.body?.trim() ?? "";
+      const cut = body.length > PITCH && !page.whole.has(id);
+      return section("Proposal", [
+        h_flex().gap(6).min_w(0).children([
+          link(`pitch:${id}`, proposal.name, proposal.url),
+          proposal.status && badge(proposal.status).flex_shrink_0(),
+        ]),
+        body && markdown(cut ? `${body.slice(0, PITCH).trimEnd()}…` : body),
+        body.length > PITCH &&
+          h_flex().child(button(cut ? "Show all" : "Show less").id(`whole:${id}`).variant("ghost").on_click(() => page.toggle(id))),
+      ]);
+    }),
+    some(brief.designs) && section("Designs", brief.designs!.map((d, i) => link(`design:${i}`, d.title || "Design", d.url))),
+    some(brief.open_questions) && section("Open questions", brief.open_questions!.map((q) => question(page, q))),
+    some(brief.decisions) && section("Decided", brief.decisions!.map((d, i) =>
+      v_flex().gap(2).children([link(`decision:${i}`, d.decision, d.url), d.why && quiet(d.why)]))),
+    some(brief.pull_requests) && section("Open pull requests", brief.pull_requests!.map((pr) =>
+      h_flex().gap(6).min_w(0).children([
+        link(`pr:${pr.repo}#${pr.number}`, `${pr.repo}#${pr.number}`, pr.url),
+        pr.draft && badge("Draft").flex_shrink_0(),
+        pr.author && text(pr.author).flex_shrink_0().text_size(11).text_color("faint"),
+      ]))),
+  ].filter(Boolean) as Child[];
+  return v_flex().id(`brief:${brief.ref ?? ""}`).flex_1().min_h(0).overflow_y_scroll().px(12).pt(4).pb(16).gap(16).children([
+    heading(brief),
+    ...sections,
+    !brief.opportunity && !brief.signal && !some(brief.proposals) &&
+      quiet("No Opportunity or Proposal is linked to this, so the pipeline has no problem, quotes or pitch for it."),
+    brief.note && quiet(brief.note),
+  ]);
+}
+
+function heading({ issue, item, proposals, signal, picked_up_by }: Brief) {
+  const title = issue
+    ? [issue.identifier, issue.title].filter(Boolean).join(" · ")
+    : proposals?.[0]?.name ?? signal?.summary ?? item?.value ?? "Brief";
+  return v_flex().gap(6).children([
+    link("heading", title, issue?.url).font_semibold(),
+    issue && h_flex().flex_wrap().gap(6).children([
+      issue.state && badge(issue.state),
+      issue.priority && badge(issue.priority),
+    ]),
+    picked_up_by?.email && text(`Picked up by ${picked_up_by.email}`).text_size(11).text_color("warning"),
+  ]);
+}
+
+function problem({ opportunity, signal }: Brief) {
+  if (opportunity) {
+    return section("Problem", [
+      link("problem", opportunity.name, opportunity.url),
+      opportunity.summary && quiet(opportunity.summary),
+      h_flex().flex_wrap().gap(6).children([
+        !!opportunity.customers && badge(count(opportunity.customers, "customer")),
+        !!opportunity.evidence && badge(count(opportunity.evidence, "Signal")),
+      ]),
+    ]);
+  }
+  return signal && section("Problem", [link("problem", signal.summary || "Signal", signal.url), signal.details && quiet(signal.details)]);
+}
+
+function customers({ signal, signals = [] }: Brief) {
+  const said = [...(signal ? [signal] : []), ...signals].filter((s) => s.quote || s.summary);
+  if (!said.length) return null;
+  return section("What customers said", [
+    ...said.slice(0, QUOTES).map(quote),
+    said.length > QUOTES && text(`and ${said.length - QUOTES} more`).text_size(11).text_color("faint"),
+  ]);
+}
+
+function quote(signal: Signal, i: number) {
+  const role = signal.speaker_role && signal.speaker_role !== "Unknown" ? signal.speaker_role : "";
+  const who = [role, signal.company].filter(Boolean).join(" at ");
+  const from = [who, signal.source].filter(Boolean).join(" · ");
+  return v_flex().pl(8).gap(2).border_l(2).border_color("border").children([
+    text(`“${(signal.quote || signal.summary || "").trim()}”`).text_size(12.5),
+    from && (signal.source_link
+      ? link(`quote:${i}`, from, signal.source_link).text_size(11)
+      : text(from).text_size(11).text_color("faint")),
+  ]);
+}
+
+function question(page: BriefPage, q: Question) {
+  const sent = page.answers[q.id];
+  const waiting = sent && (sent.state === "pending" || sent.state === "sent");
+  const closed = waiting || sent?.state === "done";
+  const open = page.answering === q.id;
+  return v_flex().id(`question:${q.id}`).gap(4).children([
+    h_flex().items_start().gap(6).children([
+      text(q.question).flex_1().min_w(0).text_size(12.5),
+      q.blocking && badge("Blocking").color("warning").flex_shrink_0(),
+      page.brief.can_answer_questions !== false && !closed && !open &&
+        icon_button("edit").id(`answer:${q.id}`).variant("ghost").tooltip("Answer").on_click(() => page.start(q)),
+    ]),
+    q.context && quiet(q.context),
+    q.options && quiet(`Options: ${q.options}`),
+    sent && text(`“${sent.text}”`).text_size(12).text_color("muted"),
+    waiting && text("Waiting for your approval in Today").text_size(11).text_color("warning"),
+    sent?.state === "done" && text("Answered").text_size(11).text_color("success"),
+    (sent?.state === "denied" || sent?.state === "failed") && text(sent.said || "Not sent").text_size(11).text_color("warning"),
+    open && v_flex().gap(6).children([
+      input(`answer-text:${q.id}`).lines(4).value(page.draft).placeholder("Your answer")
+        .on_change(({ value }) => page.type(value)).on_submit(({ value }) => { page.type(value); page.send(q); }),
+      page.problem && text(page.problem).text_size(11).text_color("warning"),
+      h_flex().gap(6).justify_end().children([
+        page.sending && spinner(),
+        button("Cancel").id("answer-cancel").variant("ghost").disabled(page.sending).on_click(() => page.cancel()),
+        button("Send for approval").id("answer-send").variant("primary").disabled(page.sending || !page.draft.trim())
+          .on_click(() => page.send(q)),
+      ]),
+    ]),
+  ]);
+}
+
+function section(title: string, body: Child[]) {
+  return v_flex().gap(6).children([text(title).text_size(11).font_medium().text_color("muted"), ...body]);
+}
+
+function link(id: string, label: string, url: string | null | undefined) {
+  const line = div().id(`link:${id}`).min_w(0).text_size(12.5).child(text(label));
+  if (!url || !/^https?:\/\//.test(url)) return line;
+  return line.text_color("accent").cursor_pointer().hover((s) => s.underline()).tooltip(url).on_click(() => openUrl(url));
+}
+
+function quiet(said: string) {
+  return text(said.trim()).text_size(12).text_color("muted");
+}
+
+function count(n: number, what: string) {
+  return `${n} ${what}${n === 1 ? "" : "s"}`;
+}
+
+function some(list: unknown[] | undefined): boolean {
+  return !!list?.length;
+}

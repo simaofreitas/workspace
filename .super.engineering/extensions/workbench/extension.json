@@ -1,9 +1,12 @@
 {
   "id": "workbench",
   "name": "Workbench",
-  "description": "What's waiting on you, running and new today, and the agents on it",
+  "description": "What's waiting on you, running and new today, the agents on it, and the brief for each chat",
   "icon": "inbox",
   "opens": "sidebar",
   "permissions": ["app.read", "app.ui", "app.write", "agents", "exec", "storage", "network"],
-  "commands": [{ "id": "refresh", "title": "Workbench: Refresh" }]
+  "commands": [
+    { "id": "refresh", "title": "Workbench: Refresh" },
+    { "id": "brief", "title": "Workbench: Show brief" }
+  ]
 }

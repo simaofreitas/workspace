@@ -1,9 +1,11 @@
 import {
-  View, div, h_flex, v_flex, text, icon, badge, button, icon_button, input, list, markdown, spinner, notify, open, openUrl,
+  View, div, h_flex, v_flex, text, icon, badge, button, icon_button, input, list, markdown, segmented, spinner, notify, open, openUrl,
   storage,
 } from "sc";
+import { answer, loadAnswers, loadBrief, type Answer, type Brief, type Question } from "./brief";
+import { briefPage } from "./brief_page";
 import { decide, loadToday, type Group, type Item, type Loaded } from "./today";
-import { loadThreads, openThread, refine, resumeThread, startThread, sync, threadOf, type App, type Project } from "./threads";
+import { loadThreads, openThread, refine, resumeThread, startThread, sync, threadOf, type App, type Chat, type Project } from "./threads";
 
 const GROUPS: { key: Group; title: string }[] = [
   { key: "waiting", title: "Waiting on you" },
@@ -24,6 +26,7 @@ const ROW = 42;
 const WIDE = 600;
 // A write can carry a whole HTML page.
 const LONGEST_DETAIL = 20_000;
+const BRIEF_FRESH_MS = 5 * 60_000;
 
 type Ask = "approve" | "request_changes" | "refine";
 
@@ -36,11 +39,13 @@ const DECIDABLE = ["proposal", "pull_request", "pipeline_write"];
 
 type Outcome = { state: "busy" | "done" | "failed"; text: string };
 type Row = { header: string; count: number } | { item: Item };
-type Saved = { loaded: Loaded | null; selected: string | null };
+type Page = "today" | "brief";
+type Saved = { loaded: Loaded | null; selected: string | null; page?: Page };
 
 // Shared by every open copy, so two of them can't act on the same item at once.
 const views = new Set<Today>();
 const outcomes = new Map<string, Outcome>();
+const briefs = new Map<string, { brief: Brief; at: number }>();
 
 export default class Today extends View {
   loaded: Loaded | null = null;
@@ -51,6 +56,18 @@ export default class Today extends View {
   asking: Ask | null = null;
   draft = "";
 
+  page: Page = "today";
+  chat: Chat | null = null;
+  /** The work whose brief shows: the selected chat's, or a thread's just started until another chat is selected. */
+  about: string | null = null;
+  briefError = "";
+  answers: Record<string, Answer> = {};
+  answering: string | null = null;
+  answerDraft = "";
+  answerProblem = "";
+  sending = false;
+  whole = new Set<string>();
+
   drawn = "";
   inFlight: Promise<void> | null = null;
   again = false;
@@ -58,7 +75,7 @@ export default class Today extends View {
   quiet = 0;
   saving = 0;
 
-  async init() {
+  async init(props: { page?: Page } | null) {
     views.add(this);
     const [saved] = await Promise.all([
       storage.get("today").catch(() => null) as Promise<Saved | null>,
@@ -66,12 +83,15 @@ export default class Today extends View {
     ]);
     if (saved?.loaded) this.show(saved.loaded);
     this.selected = saved?.selected ?? null;
+    this.page = props?.page ?? saved?.page ?? "today";
 
     this.on("issues", () => this.schedule());
     this.on("agents", () => this.schedule());
     this.on("worktrees", () => { this.readProjects(); });
     // The core's own changes raise no app event, so the tick that updates ages also reads again.
     this.setInterval(() => { this.notify(); this.refresh(); }, 60_000);
+    // Super has no event for another chat being selected.
+    this.setInterval(() => { if (this.page === "brief") this.readProjects(); }, 3_000);
 
     const first = this.refresh();
     if (!this.loaded) await first;
@@ -84,7 +104,8 @@ export default class Today extends View {
 
   async readProjects() {
     try {
-      const { projects, dropped } = await sync((c, a) => this.run(c, a));
+      const { projects, dropped, chat } = await sync((c, a) => this.run(c, a));
+      this.follow(chat);
       for (const id of dropped) outcomes.delete(id);
       if (!dropped.length && JSON.stringify(projects) === JSON.stringify(this.projects)) return;
       this.projects = projects;
@@ -94,16 +115,83 @@ export default class Today extends View {
     }
   }
 
+  follow(chat: Chat | null) {
+    const moved = chat?.key !== this.chat?.key;
+    if (!moved && chat?.ref === this.chat?.ref) return;
+    this.chat = chat;
+    this.showWork(chat?.ref ?? null);
+  }
+
+  showWork(ref: string | null) {
+    if (ref === this.about) return;
+    this.about = ref;
+    this.briefError = "";
+    this.stopAnswering();
+    this.notify();
+    if (this.page === "brief") this.readBrief();
+  }
+
+  turnTo(page: Page) {
+    this.page = page;
+    this.saveSoon();
+    this.notify();
+    if (page === "brief") {
+      this.readProjects();
+      this.readBrief();
+    }
+  }
+
+  async readBrief(again = false) {
+    const ref = this.about;
+    if (!ref) return;
+    const kept = briefs.get(ref);
+    try {
+      if (again || !kept || Date.now() - kept.at > BRIEF_FRESH_MS) {
+        briefs.set(ref, { brief: await loadBrief((u, o) => this.fetch(u, o), ref), at: Date.now() });
+      }
+      if (briefs.get(ref)?.brief.open_questions?.length) this.answers = await loadAnswers((u, o) => this.fetch(u, o));
+      if (ref === this.about) this.briefError = "";
+    } catch (e) {
+      if (ref === this.about) this.briefError = e instanceof Error ? e.message : String(e);
+      console.log(`workbench: brief for ${ref}: ${e}`);
+    }
+    this.notify();
+  }
+
+  stopAnswering() {
+    this.answering = null;
+    this.answerDraft = "";
+    this.answerProblem = "";
+  }
+
+  async sendAnswer(question: Question) {
+    const said = this.answerDraft.trim();
+    if (!said || this.sending) return;
+    this.sending = true;
+    this.answerProblem = "";
+    this.notify();
+    try {
+      this.answers = { ...this.answers, [question.id]: await answer((u, o) => this.fetch(u, o), question, said) };
+      if (this.answering === question.id) this.stopAnswering();
+      this.refresh();
+    } catch (e) {
+      this.answerProblem = `Not sent: ${e instanceof Error ? e.message : e}`;
+    }
+    this.sending = false;
+    this.notify();
+  }
+
   schedule() {
     if (this.quiet) this.clearTimeout(this.quiet);
-    this.quiet = this.setTimeout(() => { this.quiet = 0; this.refresh(); }, 250);
+    this.quiet = this.setTimeout(() => { this.quiet = 0; this.readProjects(); this.refresh(); }, 250);
   }
 
   /** A refresh the user asked for shows the spinner; background ones stay quiet. */
   ask(): Promise<void> {
     this.asked = true;
     this.notify();
-    return this.refresh().finally(() => { this.asked = false; this.notify(); });
+    const brief = this.page === "brief" ? this.readBrief(true) : null;
+    return Promise.all([this.refresh(), brief]).then(() => {}).finally(() => { this.asked = false; this.notify(); });
   }
 
   /** One read at a time; a request during a read runs once more after it. */
@@ -127,6 +215,7 @@ export default class Today extends View {
         console.log(`workbench: ${this.error}`);
       }
     } while (this.again);
+    if (this.page === "brief") await this.readBrief();
   }
 
   show(loaded: Loaded) {
@@ -179,10 +268,13 @@ export default class Today extends View {
 
   app: App = { run: (c, a) => this.run(c, a), exec: (p, a, o) => this.exec(p, a, o) };
 
-  start(item: Item, project: Project) {
+  async start(item: Item, project: Project) {
     const sample = !!this.loaded?.sample;
-    return this.act(item, `Starting in ${project.name}`, `Started in ${project.name}`, () =>
+    const started = await this.act(item, `Starting in ${project.name}`, `Started in ${project.name}`, () =>
       startThread(this.app, item, sample, project));
+    if (!started || sample || this.selected !== item.id) return;
+    this.showWork(item.id);
+    this.turnTo("brief");
   }
 
   resume(item: Item) {
@@ -226,7 +318,7 @@ export default class Today extends View {
 
   save() {
     this.saving = 0;
-    const saved: Saved = { loaded: this.loaded, selected: this.selected };
+    const saved: Saved = { loaded: this.loaded, selected: this.selected, page: this.page };
     storage.set("today", saved).catch((e) => console.log(`workbench: ${e}`));
   }
 
@@ -236,7 +328,9 @@ export default class Today extends View {
     const wide = this.context.placement !== "sidebar" && this.context.width >= WIDE;
     return v_flex().size_full().children([
       this.header(),
-      this.rows.length === 0
+      this.page === "brief"
+        ? this.brief()
+        : this.rows.length === 0
         ? this.empty()
         : (wide ? div().flex_row() : v_flex()).flex_1().min_h(0).w_full().children([
             div().flex_1().min_w(0).min_h(0).child(this.list()),
@@ -248,7 +342,8 @@ export default class Today extends View {
 
   header() {
     return h_flex().flex_shrink_0().px(12).py(6).gap(6).children([
-      text("Today").text_size(12.5).font_semibold(),
+      segmented([{ value: "today", label: "Today" }, { value: "brief", label: "Brief" }]).id("page").value(this.page)
+        .on_change(({ value }) => this.turnTo(value as Page)),
       div().flex_1(),
       this.asked && spinner(),
       icon_button("refresh").id("refresh").variant("ghost").tooltip("Refresh").on_click(() => { this.ask(); }),
@@ -364,22 +459,58 @@ export default class Today extends View {
     ]);
   }
 
+  brief() {
+    const brief = this.about ? briefs.get(this.about)?.brief : null;
+    if (!brief) {
+      if (!this.about) return blank("book", "No brief for this chat", "It isn't a Workbench thread, and its worktree has no linked issue or pull request");
+      if (this.briefError) return blank("circle-alert", "Can't read the brief", this.briefError);
+      return v_flex().flex_1().items_center().justify_center().child(spinner());
+    }
+    return briefPage({
+      brief,
+      answers: this.answers,
+      answering: this.answering,
+      draft: this.answerDraft,
+      sending: this.sending,
+      problem: this.answerProblem,
+      whole: this.whole,
+      start: (question) => { this.stopAnswering(); this.answering = question.id; },
+      type: (said) => { this.answerDraft = said; },
+      send: (question) => { this.sendAnswer(question); },
+      cancel: () => this.stopAnswering(),
+      toggle: (id) => { if (!this.whole.delete(id)) this.whole.add(id); },
+    });
+  }
+
   empty() {
-    return v_flex().flex_1().items_center().justify_center().gap(8).p(20).children([
-      icon(this.error ? "circle-alert" : "circle-check").w(16).h(16).text_color("faint"),
-      text(this.error ? "Can't read Today from the workbench core" : "Nothing for you today")
-        .text_size(12).text_color("muted").text_center(),
-    ]);
+    return this.error
+      ? blank("circle-alert", "Can't read Today from the workbench core")
+      : blank("circle-check", "Nothing for you today");
   }
 
   note() {
+    if (this.page === "brief") {
+      const stale = this.briefError && this.about && briefs.has(this.about);
+      return stale ? this.footer("Couldn't refresh. Showing the last brief.", this.briefError) : null;
+    }
     const said = this.error
       ? this.rows.length > 0 ? "Couldn't refresh. Showing the last update." : "Is the workbench daemon running?"
       : this.loaded?.sample ? "Sample data: the core has no Today yet" : "";
-    if (!said) return null;
-    return text(said).flex_shrink_0().px(12).py(6).border_t(1).border_color("separator")
-      .text_size(11).text_color(this.error ? "warning" : "faint").truncate().tooltip(this.error || said);
+    return said ? this.footer(said, this.error) : null;
   }
+
+  footer(said: string, error: string) {
+    return text(said).flex_shrink_0().px(12).py(6).border_t(1).border_color("separator")
+      .text_size(11).text_color(error ? "warning" : "faint").truncate().tooltip(error || said);
+  }
+}
+
+function blank(name: string, title: string, why = "") {
+  return v_flex().flex_1().items_center().justify_center().gap(8).p(20).children([
+    icon(name).w(16).h(16).text_color("faint"),
+    text(title).text_size(12).text_color("muted").text_center(),
+    why && text(why).text_size(11).text_color("faint").text_center(),
+  ]);
 }
 
 function shown(detail: string): string {
@@ -398,6 +529,11 @@ function ageOf(at: string): string {
 }
 
 export async function onCommand(id: string) {
+  if (id === "brief") {
+    for (const view of views) view.turnTo("brief");
+    await open("sidebar", { page: "brief" });
+    return;
+  }
   if (id !== "refresh") return;
   if (views.size === 0) {
     await open("sidebar");
