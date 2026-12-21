@@ -43,6 +43,28 @@ export async function loadBrief(fetch: Fetch, ref: string): Promise<Brief> {
   return brief;
 }
 
+/** Where each pull request's review page is: its change key by `repo#number`, and the pipeline's address. */
+export type ReviewPages = { keys: Map<string, string>; pipeline: string };
+
+export async function loadReviewPages(fetch: Fetch): Promise<ReviewPages> {
+  const [{ url }, { changes = [] }] = await Promise.all([
+    ask(fetch, "/pipeline"),
+    // The tool has no lookup by pull request, and the whole list is quicker than one change's context.
+    ask(fetch, "/pipeline/read", { tool: "list_changes", arguments: { limit: 200 } }),
+  ]);
+  const keys = new Map<string, string>();
+  for (const change of changes) for (const pull of change.pull_requests ?? []) keys.set(pull, change.change);
+  return { keys, pipeline: url };
+}
+
+export function reviewPage({ keys, pipeline }: ReviewPages, brief: Brief): string | null {
+  for (const { repo, number } of brief.pull_requests ?? []) {
+    const key = keys.get(`${repo.split("/").pop()}#${number}`);
+    if (key) return `${pipeline}/reviews/change?key=${encodeURIComponent(key)}`;
+  }
+  return null;
+}
+
 const TOOL = "answer_question";
 
 /** A change to the pipeline that someone asked for. `asked_by` is `super:<chat>` for an agent in Super. */

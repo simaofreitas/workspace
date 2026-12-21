@@ -3,7 +3,7 @@ import {
   storage,
 } from "sc";
 import { loadApprovals, pullKey, type Approvals } from "./approvals";
-import { answer, answersIn, loadBrief, loadWrites, questionOf, type Answer, type Brief, type Question, type Write } from "./brief";
+import { answer, answersIn, loadBrief, loadReviewPages, loadWrites, questionOf, reviewPage, type ReviewPages, type Answer, type Brief, type Question, type Write } from "./brief";
 import { briefPage, section, type Child } from "./brief_page";
 import { program } from "./programs";
 import { Stacks } from "./stacks_page";
@@ -32,6 +32,7 @@ const ROOMY = 480;
 const LONGEST_DETAIL = 20_000;
 const WAITING = 600;
 const BRIEF_FRESH_MS = 5 * 60_000;
+const MISSING_PAGE_MS = 30_000;
 
 type Ask = "approve" | "request_changes" | "refine";
 
@@ -54,6 +55,7 @@ const outcomes = new Map<string, Outcome>();
 const briefs = new Map<string, { brief: Brief; at: number }>();
 const briefErrors = new Map<string, string>();
 const approvals = new Map<string, Approvals>();
+let reviewPages: { pages: ReviewPages; at: number } | null = null;
 
 export default class Today extends View {
   loaded: Loaded | null = null;
@@ -202,6 +204,18 @@ export default class Today extends View {
     this.notify();
   }
 
+  async readReviewPages(brief: Brief) {
+    // A pull request opened since the last read isn't in the list yet.
+    const fresh = reviewPages && reviewPage(reviewPages.pages, brief) ? BRIEF_FRESH_MS : MISSING_PAGE_MS;
+    if (reviewPages && Date.now() - reviewPages.at < fresh) return;
+    try {
+      reviewPages = { pages: await loadReviewPages((u, o) => this.fetch(u, o)), at: Date.now() };
+      for (const view of views) view.notify();
+    } catch (e) {
+      console.log(`workbench: review pages: ${e}`);
+    }
+  }
+
   /** What waits for the person on the selected chat's work: what its agents and their own answers ask for, and the work itself. */
   waiting(brief: Brief | null | undefined): Item[] {
     if (this.loaded?.sample) return [];
@@ -228,6 +242,7 @@ export default class Today extends View {
       }
       const { brief } = briefs.get(ref)!;
       if (this.page !== "brief" && brief.open_questions?.length) await this.readWrites();
+      if (brief.review) this.readReviewPages(brief);
       if (briefs.get(ref) !== kept || brief.pull_requests?.some((pr) => !approvals.has(pullKey(pr)))) this.readApprovals(brief);
       briefErrors.delete(ref);
     } catch (e) {
@@ -433,7 +448,7 @@ export default class Today extends View {
 
   header() {
     return h_flex().flex_shrink_0().px(12).py(6).gap(6).children([
-      segmented([{ value: "today", label: "Today" }, { value: "brief", label: "Brief" }, { value: "stacks", label: "Stacks" }]).id("page").value(this.page)
+      segmented([{ value: "today", label: "Today" }, { value: "brief", label: "Review" }, { value: "stacks", label: "Stacks" }]).id("page").value(this.page)
         .on_change(({ value }) => this.turnTo(value as Page)),
       div().flex_1(),
       this.asked && spinner(),
@@ -503,8 +518,8 @@ export default class Today extends View {
           : v_flex().id(`detail:${item.id}`).flex_1().min_h(0).overflow_y_scroll().px(12).pb(12).gap(8).children([
               markdown(shown(item.detail)),
               this.showing() && (failed
-                ? text(`Can't read the brief: ${failed}`).text_size(11).text_color("warning")
-                : h_flex().gap(6).children([spinner(), text("Reading the brief").text_size(11).text_color("faint")])),
+                ? text(`Can't read the review: ${failed}`).text_size(11).text_color("warning")
+                : h_flex().gap(6).children([spinner(), text("Reading the review").text_size(11).text_color("faint")])),
             ]),
       ]);
   }
@@ -567,9 +582,9 @@ export default class Today extends View {
     const waiting = this.waitingSection(brief);
     if (!brief) {
       if (waiting.length) return v_flex().id("waiting-only").flex_1().min_h(0).overflow_y_scroll().px(12).pt(4).pb(16).gap(16).children(waiting);
-      if (!this.about) return blank("book", "No brief for this chat", "It isn't a Workbench thread, and its worktree has no linked issue or pull request");
+      if (!this.about) return blank("book", "No review for this chat", "It isn't a Workbench thread, and its worktree has no linked issue or pull request");
       const failed = briefErrors.get(this.about);
-      if (failed) return blank("circle-alert", "Can't read the brief", failed);
+      if (failed) return blank("circle-alert", "Can't read the review", failed);
       return v_flex().flex_1().items_center().justify_center().child(spinner());
     }
     return this.drawBrief(brief, false, waiting);
@@ -596,6 +611,7 @@ export default class Today extends View {
       titled,
       waiting,
       approvals,
+      reviewUrl: reviewPages && brief.review ? reviewPage(reviewPages.pages, brief) : null,
       unread: this.approvalsError,
       answers: this.answers,
       answering: this.answering,
@@ -621,7 +637,7 @@ export default class Today extends View {
     if (this.page === "stacks") return null;
     if (this.page === "brief") {
       const stale = this.about && briefs.has(this.about) && briefErrors.get(this.about);
-      return stale ? this.footer("Couldn't refresh. Showing the last brief.", stale) : null;
+      return stale ? this.footer("Couldn't refresh. Showing the last review.", stale) : null;
     }
     const said = this.error
       ? this.rows.length > 0 ? "Couldn't refresh. Showing the last update." : "Is the workbench daemon running?"

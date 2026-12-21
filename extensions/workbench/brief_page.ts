@@ -14,6 +14,8 @@ export type BriefPage = {
   /** What waits for the person's approval, shown first. */
   waiting: Child[];
   approvals: Map<string, Approvals>;
+  /** The review's page in the pipeline, where its questions are answered. */
+  reviewUrl: string | null;
   /** Why the approvals couldn't be read. */
   unread: string;
   answers: Record<string, Answer>;
@@ -97,7 +99,7 @@ function approvalsOf(found: Approvals | undefined): Child[] {
 function heading({ issue, item, proposals, signal, picked_up_by }: Brief) {
   const title = issue
     ? [issue.identifier, issue.title].filter(Boolean).join(" · ")
-    : proposals?.[0]?.name ?? signal?.summary ?? item?.value ?? "Brief";
+    : proposals?.[0]?.name ?? signal?.summary ?? item?.value ?? "Review";
   return v_flex().gap(6).children([
     link("heading", title, issue?.url).font_semibold(),
     issue && h_flex().flex_wrap().gap(6).children([
@@ -108,7 +110,7 @@ function heading({ issue, item, proposals, signal, picked_up_by }: Brief) {
   ]);
 }
 
-function review({ brief: { review }, whole, toggle }: BriefPage): Child[] {
+function review({ brief: { review }, whole, toggle, reviewUrl }: BriefPage): Child[] {
   if (!review) return [];
   const steps = (review.checklist ?? []).filter((step) => !step.done);
   return [
@@ -119,9 +121,13 @@ function review({ brief: { review }, whole, toggle }: BriefPage): Child[] {
         review.stale && badge("Before the newest commits").color("warning"),
       ]),
       review.summary && markdown(review.summary),
+      reviewUrl && link("review-page", "Open the review", reviewUrl),
     ]),
     some(review.findings) && section("Findings", review.findings!.map((f, i) => finding(f, `finding:${i}`, whole, toggle))),
-    some(review.questions) && section("The reviewer asks", review.questions!.map((q) => markdown(`- ${q}`))),
+    some(review.questions) && section("The reviewer asks", [
+      ...review.questions!.map((q) => markdown(`- ${q}`)),
+      reviewUrl ? link("review-answer", "Answer on the review page", reviewUrl) : quiet("Answer these on the change's review page in the pipeline."),
+    ]),
     !!steps.length && section("Still to check", steps.map((step) =>
       v_flex().gap(2).children([markdown(`- ${step.item}`), step.note && v_flex().pl(12).child(quiet(step.note))]))),
   ];
