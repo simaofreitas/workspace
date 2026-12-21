@@ -131,6 +131,27 @@ async fn mcp(State(fake): State<Shared>, Json(message): Json<Value>) -> Json<Val
                 false,
             )
         }
+        "get_today" => reply(
+            json!({
+                "built": "2026-12-20T06:00:00+00:00",
+                "most_important": [
+                    { "id": "review:SOL-5600", "title": "Review Jan's change", "why": "", "meta": "solea #1256",
+                      "url": "https://x/reviews/change?key=SOL-5600", "mark": "" },
+                    { "id": "review:branch:sf/fix", "title": "Merge your fix", "why": "It's approved.",
+                      "meta": "solea #1644 · ready to merge", "url": "https://x/reviews/change?key=branch%3Asf%2Ffix",
+                      "mark": "" },
+                ],
+                "if_time": [
+                    { "id": "notion:proposal:p1", "title": "Review the designs", "why": "", "meta": "Proposal",
+                      "url": "https://x/proposals/p1", "mark": "done" },
+                    { "id": "notion:opportunity:o9", "title": "Look at the new Opportunity \"Portal requests fail\"",
+                      "why": "", "meta": "New · 1 Signal", "url": "https://x/opportunities/o9", "mark": "" },
+                    { "id": "notion:opportunity:o8", "title": "Seen", "why": "", "meta": "", "url": "", "mark": "tomorrow" },
+                ],
+                "columns": [], "url": "https://x/today",
+            }),
+            false,
+        ),
         "publish_artifact" => reply(
             json!({ "done": "Published simao:bulk-reschedule v2." }),
             false,
@@ -203,12 +224,19 @@ async fn today_groups_live_items_in_the_extensions_shape() {
     let (status, body) = today(&url).await;
     assert_eq!(status, 200, "{body}");
     the_extension_can_show(&body);
-    assert_eq!(ids(&body, "waiting"), ["change:SOL-5600", "notion:p1"]);
+    // The console's Today adds your own change and the Opportunity, and takes away the Proposal marked done there.
+    assert_eq!(
+        ids(&body, "waiting"),
+        ["change:SOL-5600", "change:branch:sf/fix"]
+    );
     assert_eq!(
         ids(&body, "running"),
         ["linear:SOL-5640", "linear:SOL-5701"]
     );
-    assert_eq!(ids(&body, "new"), ["linear:SOL-5700", "notion:s1"]);
+    assert_eq!(
+        ids(&body, "new"),
+        ["linear:SOL-5700", "notion:s1", "notion:o9"]
+    );
     assert_eq!(body["problems"], json!([]));
 
     let items = body["items"].as_array().unwrap();
@@ -222,15 +250,19 @@ async fn today_groups_live_items_in_the_extensions_shape() {
     assert!(detail.contains("- `solea#1256`: Checks failing (yours to review)\n  - lint"));
     assert!(detail.contains("before the newest commits"));
 
-    let decide = &items[1];
-    assert_eq!(decide["kind"], "proposal");
-    assert_eq!(decide["title"], "Decide: Bulk reschedule for weather days");
-    assert!(
-        decide["detail"]
-            .as_str()
-            .unwrap()
-            .contains("[Designs](https://x/designs/1)")
+    let yours = &items[1];
+    assert_eq!(yours["kind"], "change");
+    assert_eq!(yours["title"], "Merge your fix");
+    assert_eq!(yours["branch"], "sf/fix");
+    assert_eq!(yours["source"], "solea #1644 · ready to merge");
+    assert_eq!(
+        yours["detail"],
+        "**It's approved.**\n\nsolea #1644 · ready to merge"
     );
+    let opportunity = items.last().unwrap();
+    assert_eq!(opportunity["kind"], "opportunity");
+    assert_eq!(opportunity["url"], "https://x/opportunities/o9");
+    assert!(opportunity["branch"].is_null());
 
     let started = &items[2];
     assert_eq!(started["branch"], "simao/sol-5640-sort");
@@ -258,12 +290,13 @@ async fn today_groups_live_items_in_the_extensions_shape() {
     assert_eq!(
         called,
         [
+            "get_today",
             "get_work_brief",
             "list_changes",
             "list_proposals",
             "list_signals"
         ],
-        "only the four read tools"
+        "only the five read tools"
     );
 }
 
@@ -275,7 +308,11 @@ async fn a_source_that_fails_is_named_and_the_rest_still_show() {
     let (status, body) = today(&url).await;
     assert_eq!(status, 200, "{body}");
     the_extension_can_show(&body);
-    assert_eq!(ids(&body, "waiting"), ["notion:p1"]);
+    // The change still comes from the console's Today; the Proposal is marked done there.
+    assert_eq!(
+        ids(&body, "waiting"),
+        ["change:SOL-5600", "change:branch:sf/fix"]
+    );
     let problems = body["problems"].as_array().unwrap();
     assert_eq!(problems.len(), 1);
     assert!(problems[0].as_str().unwrap().starts_with("Reviews: "));

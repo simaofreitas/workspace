@@ -7,6 +7,10 @@
 //! - **New**: your issues that haven't started (`get_work_brief` with no item), and Signals that need a human
 //!   (`list_signals`).
 //!
+//! The pipeline's own Today (`get_today`), the list the console shows, adds what those four don't have, such as a new
+//! Opportunity to pick up or your own change to merge: its most important items wait on you, the rest are new. What
+//! the person marked done there, or asked to see tomorrow, leaves this Today too.
+//!
 //! Each source is read on its own. One that fails leaves its items out and says why in `problems`, so a missing
 //! GitHub login on Reviews doesn't hide your issues.
 
@@ -66,7 +70,7 @@ impl Client {
     /// Today for the signed-in person. `threads` are the workbench's own, so an issue a thread is on shows as running.
     /// Fails only when no source could be read, such as when nobody is signed in.
     pub async fn today(&self, threads: &[Thread]) -> Result<Today> {
-        let (issues, changes, proposals, signals) = tokio::join!(
+        let (issues, changes, proposals, signals, day) = tokio::join!(
             self.call_tool("get_work_brief", json!({})),
             self.call_tool(
                 "list_changes",
@@ -80,6 +84,7 @@ impl Client {
                 "list_signals",
                 json!({ "triage": "Needs human", "days": SIGNAL_DAYS, "limit": MOST_SIGNALS })
             ),
+            self.call_tool("get_today", json!({})),
         );
         let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let mut today = Today {
@@ -105,6 +110,7 @@ impl Client {
         let proposals = take("Proposals", proposals, &mut today);
         let issues = take("Linear issues", issues, &mut today);
         let signals = take("Signals", signals, &mut today);
+        let day = take("Your day", day, &mut today);
         if let Some(changes) = changes {
             today.items.extend(
                 list(&changes, "changes")
@@ -134,6 +140,9 @@ impl Client {
             today
                 .items
                 .extend(list(&signals, "signals").iter().map(|s| signal(s, &now)));
+        }
+        if let Some(day) = day {
+            add_day(&mut today.items, &day, &now);
         }
         if read == 0 {
             bail!(first_error.unwrap_or_default());
@@ -365,6 +374,64 @@ fn issue(issue: &Value, threads: &[Thread], now: &str) -> Option<Item> {
 }
 
 /// A Signal that needs a human: what was said, by whom, and where.
+/// The console's Today: the items the other sources don't have, in its order, less what the person marked there.
+fn add_day(items: &mut Vec<Item>, day: &Value, now: &str) {
+    let built = some(text(day, "built")).unwrap_or_else(|| now.into());
+    for (section, group) in [("most_important", Group::Waiting), ("if_time", Group::New)] {
+        for entry in list(day, section) {
+            let (reference, kind) = reference_of(text(entry, "id"));
+            if reference.is_empty() {
+                continue;
+            }
+            // `done`, or `tomorrow` for asked to see it again tomorrow.
+            if !text(entry, "mark").is_empty() {
+                items.retain(|item| item.id != reference);
+                continue;
+            }
+            if items.iter().any(|item| item.id == reference) {
+                continue;
+            }
+            let why = text(entry, "why");
+            let meta = text(entry, "meta");
+            let detail = match (why.is_empty(), meta.is_empty()) {
+                (false, false) => format!("**{why}**\n\n{meta}"),
+                (false, true) => format!("**{why}**"),
+                _ => meta.to_string(),
+            };
+            items.push(Item {
+                branch: reference.strip_prefix("change:branch:").map(str::to_string),
+                id: reference,
+                group,
+                kind: kind.into(),
+                title: some(text(entry, "title")).unwrap_or_else(|| "Untitled".into()),
+                source: some(meta).unwrap_or_else(|| "Product pipeline".into()),
+                url: some(text(entry, "url")).filter(|u| u.starts_with("https://")),
+                updated_at: built.clone(),
+                detail,
+                thread: None,
+            });
+        }
+    }
+}
+
+/// The console names items `review:<change key>` and `notion:<kind>:<page id>`; everywhere else they are
+/// `change:<key>` and `notion:<page id>`. A change it lists that isn't waiting on your review is your own.
+fn reference_of(id: &str) -> (String, &str) {
+    if let Some(key) = id.strip_prefix("review:") {
+        return (format!("change:{key}"), "change");
+    }
+    if let Some((kind, page)) = id
+        .strip_prefix("notion:")
+        .and_then(|rest| rest.split_once(':'))
+    {
+        return (format!("notion:{page}"), kind);
+    }
+    match id.split_once(':') {
+        Some((kind, _)) => (id.to_string(), kind),
+        None => (id.to_string(), "task"),
+    }
+}
+
 fn signal(signal: &Value, now: &str) -> Item {
     let mut detail = String::from("**Needs a human** to triage it.");
     let facts: Vec<String> = [("Type", "type"), ("Area", "area"), ("Lane", "lane")]

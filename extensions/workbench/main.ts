@@ -23,6 +23,8 @@ const KINDS: Record<string, { label: string; icon: string; color: "info" | "acce
   proposal: { label: "Proposal", icon: "lightbulb-sparkle", color: "warning" },
   signal: { label: "Signal", icon: "bug", color: "error" },
   pipeline_write: { label: "Agent's write", icon: "tool-edit", color: "warning" },
+  opportunity: { label: "Opportunity", icon: "target", color: "accent" },
+  change: { label: "Your change", icon: "pull-request", color: "info" },
 };
 
 // `list()` needs every row, group titles included, to be the same height.
