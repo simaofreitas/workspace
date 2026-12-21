@@ -1,11 +1,12 @@
 import {
-  View, div, h_flex, v_flex, text, icon, button, icon_button, input, list, markdown, segmented, spinner, notify, open, openUrl,
+  View, div, h_flex, v_flex, text, icon, button, icon_button, input, list, markdown, segmented, select, spinner, notify, open, openUrl,
   storage,
 } from "sc";
 import { loadApprovals, pullKey, type Approvals } from "./approvals";
 import { answer, answersIn, loadBrief, loadReviewPages, loadWrites, questionOf, reviewPage, type ReviewPages, type Answer, type Brief, type Question, type Write } from "./brief";
 import { briefPage, section, type Child } from "./brief_page";
 import { program } from "./programs";
+import { Assets } from "./assets_page";
 import { Stacks } from "./stacks_page";
 import { decide, loadToday, type Group, type Item, type Loaded } from "./today";
 import { chatsIn, loadThreads, openThread, refine, resumeThread, startThread, sync, threadOf, type App, type Chat, type Project } from "./threads";
@@ -45,12 +46,21 @@ const DECIDABLE = ["proposal", "pull_request", "pipeline_write"];
 
 type Outcome = { state: "busy" | "done" | "failed"; text: string };
 type Row = { header: string; count: number } | { item: Item };
-type Page = "today" | "brief" | "stacks";
+type Page = "today" | "brief" | "assets" | "stacks";
+const PAGES: { value: Page; label: string }[] = [
+  { value: "today", label: "Today" },
+  { value: "brief", label: "Review" },
+  { value: "assets", label: "Assets" },
+  { value: "stacks", label: "Stacks" },
+];
+// Four words don't fit side by side in a narrow sidebar.
+const TABS_FIT = 360;
 type Saved = { loaded: Loaded | null; selected: string | null; page?: Page };
 
 // Shared by every open copy, so two of them can't act on the same item at once.
 const views = new Set<Today>();
 const stacks = new Stacks(() => { for (const view of views) view.notify(); });
+const assets = new Assets(() => { for (const view of views) view.notify(); });
 const outcomes = new Map<string, Outcome>();
 const briefs = new Map<string, { brief: Brief; at: number }>();
 const briefErrors = new Map<string, string>();
@@ -157,7 +167,7 @@ export default class Today extends View {
     this.about = ref;
     this.stopAnswering();
     this.notify();
-    if (this.page === "brief") this.readBrief();
+    if (this.page === "brief" || this.page === "assets") this.readBrief();
   }
 
   turnTo(page: Page) {
@@ -174,7 +184,7 @@ export default class Today extends View {
   /** The work whose brief is on screen: the selected chat's, or in Today the selected item's. */
   showing(): string | null {
     if (this.page === "stacks") return null;
-    if (this.page === "brief") return this.about;
+    if (this.page === "brief" || this.page === "assets") return this.about;
     const row = this.rows[this.selectedIndex()];
     return row && "item" in row && row.item.kind !== "pipeline_write" && !this.loaded?.sample ? row.item.id : null;
   }
@@ -243,6 +253,7 @@ export default class Today extends View {
       const { brief } = briefs.get(ref)!;
       if (this.page !== "brief" && brief.open_questions?.length) await this.readWrites();
       if (brief.review) this.readReviewPages(brief);
+      if (this.page === "assets") assets.load(ref, brief, again);
       if (briefs.get(ref) !== kept || brief.pull_requests?.some((pr) => !approvals.has(pullKey(pr)))) this.readApprovals(brief);
       briefErrors.delete(ref);
     } catch (e) {
@@ -434,6 +445,8 @@ export default class Today extends View {
       this.header(),
       this.page === "stacks"
         ? stacks.draw(this.chat?.worktree ?? null)
+        : this.page === "assets"
+        ? assets.draw(this.about, this.about ? (briefs.get(this.about)?.brief ?? (briefErrors.has(this.about) ? null : undefined)) : null, this.context.width)
         : this.page === "brief"
         ? this.brief()
         : this.rows.length === 0
@@ -448,7 +461,7 @@ export default class Today extends View {
 
   header() {
     return h_flex().flex_shrink_0().px(12).py(6).gap(6).children([
-      segmented([{ value: "today", label: "Today" }, { value: "brief", label: "Review" }, { value: "stacks", label: "Stacks" }]).id("page").value(this.page)
+      (this.context.width > 0 && this.context.width < TABS_FIT ? select(PAGES) : segmented(PAGES)).id("page").value(this.page)
         .on_change(({ value }) => this.turnTo(value as Page)),
       div().flex_1(),
       this.asked && spinner(),
@@ -635,6 +648,7 @@ export default class Today extends View {
 
   note() {
     if (this.page === "stacks") return null;
+    if (this.page === "assets") return null;
     if (this.page === "brief") {
       const stale = this.about && briefs.has(this.about) && briefErrors.get(this.about);
       return stale ? this.footer("Couldn't refresh. Showing the last review.", stale) : null;

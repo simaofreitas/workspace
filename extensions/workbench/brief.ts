@@ -11,6 +11,7 @@ export type Finding = { title: string; severity?: Text; file?: Text; line?: numb
 /** The reviewer agent's review of a change. */
 export type Review = {
   verdict?: Text; summary?: Text; risk_level?: Text; stale?: boolean;
+  previews?: { url: string; title?: Text; pr?: Text }[];
   findings?: Finding[]; questions?: string[]; checklist?: { item: string; done?: boolean; note?: Text }[];
 };
 export type Brief = {

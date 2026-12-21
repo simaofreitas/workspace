@@ -5,5 +5,5 @@ set -eu
 src="$(cd "$(dirname "$0")" && pwd)/workbench"
 dest="$HOME/.super.engineering/extensions/workbench"
 mkdir -p "$dest"
-rsync -a --delete "$src/" "$dest/"
+rsync -a --delete --exclude /.media/ "$src/" "$dest/"
 echo "Installed in $dest"
