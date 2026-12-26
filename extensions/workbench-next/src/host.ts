@@ -94,3 +94,40 @@ document.addEventListener(
   },
   true
 );
+
+// People's pictures come from Google, GitHub and Slack, which a page in Super can't reach: the daemon brings each one as
+// a data URL, once. A picture it can't bring stays hidden rather than showing a broken image.
+const pictures = new Map<string, Promise<string>>();
+
+function pictureOf(url: string): Promise<string> {
+  let found = pictures.get(url);
+  if (!found) {
+    found = sc
+      .fetch(`${CORE}/console/picture?url=${encodeURIComponent(url)}`)
+      .then((answer) => (answer.status === 200 ? String(JSON.parse(answer.body).data ?? '') : ''))
+      .catch(() => '');
+    pictures.set(url, found);
+  }
+  return found;
+}
+
+function bring(image: HTMLImageElement) {
+  const src = image.getAttribute('src') ?? '';
+  if (!/^https?:\/\//.test(src)) return;
+  image.style.visibility = 'hidden';
+  void pictureOf(src).then((data) => {
+    if (image.getAttribute('src') !== src || !data) return;
+    image.src = data;
+    image.style.visibility = '';
+  });
+}
+
+new MutationObserver((changes) => {
+  for (const change of changes) {
+    if (change.type === 'attributes' && change.target instanceof HTMLImageElement) bring(change.target);
+    for (const node of change.addedNodes) {
+      if (node instanceof HTMLImageElement) bring(node);
+      else if (node instanceof Element) node.querySelectorAll('img').forEach(bring);
+    }
+  }
+}).observe(document.documentElement, { subtree: true, childList: true, attributes: true, attributeFilter: ['src'] });
