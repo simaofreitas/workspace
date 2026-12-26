@@ -1,10 +1,10 @@
 #!/bin/sh
-# Builds Workbench (new) from the pipeline's own Today components and installs it in Super for every project.
+# Builds Workbench from the product pipeline's own web app and installs it in Super for every project.
 # It builds from the pipeline's origin/main (PIPELINE_REF), read from the product-pipeline repository beside this one
 # (PIPELINE_REPO) without touching that checkout. PIPELINE builds from a checkout's files as they are instead.
 set -eu
 here="$(cd "$(dirname "$0")" && pwd)"
-dest="$HOME/.super.engineering/extensions/workbench-next"
+dest="$HOME/.super.engineering/extensions/workbench"
 if [ -z "${PIPELINE:-}" ]; then
   repo="${PIPELINE_REPO:-$here/../../../product-pipeline}"
   ref="${PIPELINE_REF:-origin/main}"

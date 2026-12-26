@@ -1,17 +1,32 @@
-// What the console's page expects from its own site, given by super.engineering instead: its `/api` calls go to the
-// workbench daemon, which makes them as the signed-in person, and its links open in the browser.
+// What the console's web app expects from its own site, given by super.engineering instead: its `/api` calls go to the
+// workbench daemon, which makes them as the signed-in person; its own pages open in a Super tab; links elsewhere open in
+// the browser. This module runs before the console's, so the router starts on the page asked for.
+
+import { isPage } from '@pipeline/url';
+
+type Context = { placement: string; worktreePath: string | null; width: number; height: number };
 
 declare global {
   const sc: {
+    readonly props: { path?: unknown } | null;
+    readonly context: Context;
     fetch(
       url: string,
       options?: { method?: string; headers?: Record<string, string>; body?: string }
     ): Promise<{ status: number; headers: Record<string, string>; body: string }>;
     openUrl(url: string): Promise<void>;
+    open(placement: 'tab' | 'pane' | 'dialog' | 'sidebar' | 'pip', props?: unknown, options?: { title?: string }): Promise<unknown>;
+    setTitle(title: string): Promise<void>;
     theme(): Record<string, string>;
-    app: { on(event: string, fn: (payload: unknown) => void): void };
+    app: {
+      run(command: string, args?: Record<string, unknown>): Promise<any>;
+      on(event: string, fn: (payload: unknown) => void): void;
+    };
   };
 }
+
+/** The sidebar shows Today and the selected branch's review; any other copy (a tab, a pane, PiP) is the whole console. */
+export const inSidebar = sc.context.placement === 'sidebar';
 
 // The daemon's default port; a page can't read WB_PORT or ~/.workbench/config.yaml.
 export const CORE = 'http://127.0.0.1:7317';
@@ -59,19 +74,48 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Res
   });
 };
 
-// A link in the console's page leaves for the browser: its own pages by path, the rest as they are.
+/** The console page a link names, as a path the console's router takes, or null for a link anywhere else. */
+export function consolePath(href: string): string | null {
+  const url = new URL(href, `${console_}/`);
+  if (url.origin !== new URL(console_).origin || !isPage(url.pathname)) return null;
+  return `${url.pathname}${url.search}${url.hash}`;
+}
+
+/** Opens a console page in a Super tab, where the whole console is. */
+export function openTab(path: string): void {
+  void sc.open('tab', { path }, { title: 'Pipeline' });
+}
+
+// A link to anywhere but the console (Slack, Linear, GitHub) opens in the browser. A console page opens in a tab from the
+// sidebar; in the tab, the console's own link handling moves there in place, so its links are given as its own paths.
 document.addEventListener(
   'click',
   (event) => {
     const link = (event.target as Element | null)?.closest?.('a[href]');
-    if (!link || event.defaultPrevented) return;
+    if (!link || event.defaultPrevented || event.button !== 0) return;
     const href = link.getAttribute('href') ?? '';
-    if (!href.startsWith('/') && !/^https?:/.test(href)) return;
-    event.preventDefault();
-    void sc.openUrl(consoleUrl(href));
+    if (!/^(\/|https?:)/.test(href)) return;
+    const path = consolePath(href);
+    if (!path || inSidebar || event.metaKey || event.ctrlKey || event.shiftKey) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (path) openTab(path);
+      else void sc.openUrl(new URL(href, `${console_}/`).href);
+      return;
+    }
+    if (href !== path) link.setAttribute('href', path);
+    link.removeAttribute('target');
   },
   true
 );
+
+// The console registers a service worker so its installed app opens offline; a page in Super has no use for one.
+if (navigator.serviceWorker) navigator.serviceWorker.register = () => Promise.reject(new Error('not in Super'));
+
+if (!inSidebar) {
+  const start = typeof sc.props?.path === 'string' && sc.props.path.startsWith('/') ? sc.props.path : '/today';
+  window.history.replaceState(null, '', start);
+}
 
 /** Follows super.engineering's light or dark theme, which the console's colours read from `prefers-color-scheme`. */
 function followTheme() {

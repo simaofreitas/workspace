@@ -1,0 +1,18 @@
+{
+  // Type-checks against the product-pipeline checkout beside this repository, as the build does without PIPELINE.
+  "compilerOptions": {
+    "target": "es2022",
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "jsx": "react-jsx",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "baseUrl": ".",
+    "paths": {
+      "@pipeline/*": ["../../../product-pipeline/web/src/*"],
+      "@tokens": ["src/vite-env.d.ts"]
+    }
+  },
+  "include": ["src/**/*.ts", "src/**/*.tsx"]
+}
