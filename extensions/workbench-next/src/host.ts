@@ -25,11 +25,29 @@ export function consoleUrl(path = ''): string {
 
 const browserFetch = window.fetch.bind(window);
 
+// Super runs at most four fetches at once for an extension and refuses the rest outright, so they wait their turn here,
+// one slot left for the page's own work.
+const MOST_AT_ONCE = 3;
+let running = 0;
+const waiting: (() => void)[] = [];
+
+async function call(url: string, options?: Parameters<typeof sc.fetch>[1]) {
+  if (running >= MOST_AT_ONCE) await new Promise<void>((go) => waiting.push(go));
+  else running++;
+  try {
+    return await sc.fetch(url, options);
+  } finally {
+    const next = waiting.shift();
+    if (next) next();
+    else running--;
+  }
+}
+
 window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
   const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
   if (!url.startsWith('/api/')) return browserFetch(input, init);
   const body = typeof init?.body === 'string' ? init.body : undefined;
-  const answer = await sc.fetch(`${CORE}/console${url}`, {
+  const answer = await call(`${CORE}/console${url}`, {
     method: init?.method ?? 'GET',
     headers: body ? { 'content-type': 'application/json' } : {},
     body,
@@ -67,7 +85,7 @@ sc.app.on('theme', followTheme);
 
 export async function readConsoleUrl(): Promise<void> {
   try {
-    const answer = await sc.fetch(`${CORE}/pipeline`);
+    const answer = await call(`${CORE}/pipeline`);
     const url = JSON.parse(answer.body)?.url;
     if (typeof url === 'string' && url.startsWith('https://')) console_ = url.replace(/\/$/, '');
   } catch {
@@ -102,10 +120,17 @@ const pictures = new Map<string, Promise<string>>();
 function pictureOf(url: string): Promise<string> {
   let found = pictures.get(url);
   if (!found) {
-    found = sc
-      .fetch(`${CORE}/console/picture?url=${encodeURIComponent(url)}`)
-      .then((answer) => (answer.status === 200 ? String(JSON.parse(answer.body).data ?? '') : ''))
-      .catch(() => '');
+    found = call(`${CORE}/console/picture?url=${encodeURIComponent(url)}`)
+      .then((answer) => {
+        if (answer.status !== 200) throw new Error(`the daemon answered ${answer.status}: ${answer.body.slice(0, 200)}`);
+        return String(JSON.parse(answer.body).data ?? '');
+      })
+      .catch((error) => {
+        // Not kept, so the next time it shows it is asked for again.
+        pictures.delete(url);
+        console.warn(`workbench: no picture from ${new URL(url).host}: ${error}`);
+        return '';
+      });
     pictures.set(url, found);
   }
   return found;
@@ -117,8 +142,9 @@ function bring(image: HTMLImageElement) {
   image.style.visibility = 'hidden';
   void pictureOf(src).then((data) => {
     if (image.getAttribute('src') !== src || !data) return;
+    image.onerror = () => console.warn(`workbench: a picture from ${new URL(src).host} came back but didn't draw`);
+    image.onload = () => (image.style.visibility = '');
     image.src = data;
-    image.style.visibility = '';
   });
 }
 
