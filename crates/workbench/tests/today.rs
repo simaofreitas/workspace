@@ -14,8 +14,9 @@ use workbench::store::Store;
 #[derive(Default)]
 struct Fake {
     called: Vec<String>,
-    /// Each console page call: its method, path, bearer and body.
+    /// Each console call: its method, path, bearer and body, and the content type of a form post.
     console: Vec<(String, String, String, String)>,
+    forms: Vec<String>,
     /// Tools that answer with an error, as list_changes does for someone without a GitHub login on Reviews.
     refuse: Vec<&'static str>,
 }
@@ -31,7 +32,7 @@ async fn fake_pipeline(refuse: Vec<&'static str>) -> (String, Shared) {
     }));
     let router = Router::new()
         .route("/mcp", post(mcp))
-        .route("/api/{*path}", axum::routing::any(console_page))
+        .route("/{*path}", axum::routing::any(console_page))
         .with_state(fake.clone());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     (base, fake)
@@ -43,27 +44,49 @@ async fn console_page(
     uri: axum::http::Uri,
     headers: axum::http::HeaderMap,
     body: String,
-) -> (axum::http::StatusCode, Json<Value>) {
-    let bearer = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string()
+    };
     let path = uri.path_and_query().unwrap().to_string();
-    fake.lock()
-        .unwrap()
-        .console
-        .push((method.to_string(), path.clone(), bearer, body));
-    if path.starts_with("/api/lists/signals") {
-        return (
-            axum::http::StatusCode::UNAUTHORIZED,
-            Json(json!({ "detail": "Not signed in" })),
-        );
+    // A sign-in refresh looks for the pipeline's OAuth metadata; this stand-in has none.
+    if path.starts_with("/.well-known/") {
+        return axum::http::StatusCode::NOT_FOUND.into_response();
     }
-    (
-        axum::http::StatusCode::OK,
-        Json(json!({ "briefing": { "left": 2 } })),
-    )
+    let mut fake = fake.lock().unwrap();
+    fake.console.push((
+        method.to_string(),
+        path.clone(),
+        header("authorization"),
+        body,
+    ));
+    if header("content-type").starts_with("application/x-www-form-urlencoded") {
+        fake.forms.push(path.clone());
+    }
+    if path.starts_with("/api/lists/signals") {
+        let refused = Json(json!({ "detail": "Not signed in" }));
+        return (axum::http::StatusCode::UNAUTHORIZED, refused).into_response();
+    }
+    if uri.path().ends_with("/preview.jpg") {
+        return (
+            [(axum::http::header::CONTENT_TYPE, "image/jpeg")],
+            vec![0xff_u8, 0xd8, 0xff],
+        )
+            .into_response();
+    }
+    if path.ends_with("/raw/") {
+        return (
+            [(axum::http::header::CONTENT_TYPE, "text/html")],
+            "<h1>The plan</h1>",
+        )
+            .into_response();
+    }
+    Json(json!({ "briefing": { "left": 2 } })).into_response()
 }
 
 async fn mcp(State(fake): State<Shared>, Json(message): Json<Value>) -> Json<Value> {
@@ -625,8 +648,9 @@ async fn a_picture_comes_only_from_the_peoples_picture_hosts() {
     let (base, _fake) = fake_pipeline(vec![]).await;
     let home = tempfile::tempdir().unwrap();
     let (url, _daemon) = daemon_for(&base, home.path(), true).await;
+    // The stand-in pipeline's own site is the pipeline's, so a foreign host stands in for any other.
     for asked in [
-        format!("{base}/me.png"),
+        "https://example.com/me.png".to_string(),
         "http://lh3.googleusercontent.com/a/x".into(),
         "nonsense".into(),
     ] {
@@ -638,4 +662,51 @@ async fn a_picture_comes_only_from_the_peoples_picture_hosts() {
             .unwrap();
         assert_eq!(answer.status().as_u16(), 400, "{asked}");
     }
+}
+
+#[tokio::test]
+async fn the_consoles_forms_and_framed_pages_come_back_as_they_are() {
+    let (base, fake) = fake_pipeline(vec![]).await;
+    let home = tempfile::tempdir().unwrap();
+    let (url, _daemon) = daemon_for(&base, home.path(), true).await;
+    let http = reqwest::Client::new();
+
+    let reminded = http
+        .post(format!("{url}/console/remind"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body("path=%2Ftoday&csrf=")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reminded.status().as_u16(), 200);
+    let page = http
+        .get(format!("{url}/console/artifacts/pedro/plan/raw/"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(page.headers()["content-type"], "text/html");
+    assert_eq!(page.text().await.unwrap(), "<h1>The plan</h1>");
+    // A thumbnail on the pipeline's own site comes as the signed-in person.
+    let picture: Value = http
+        .get(format!("{url}/console/picture"))
+        .query(&[(
+            "url",
+            format!("{base}/artifacts/pedro/plan/preview.jpg?v=2"),
+        )])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(picture["data"], "data:image/jpeg;base64,/9j/", "{picture}");
+
+    let fake = fake.lock().unwrap();
+    assert_eq!(fake.forms, ["/remind"]);
+    let thumbnail = fake
+        .console
+        .iter()
+        .find(|c| c.1.ends_with("preview.jpg?v=2"))
+        .unwrap();
+    assert_eq!(thumbnail.2, "Bearer mcp_at_0");
 }
