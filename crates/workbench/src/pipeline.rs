@@ -292,6 +292,13 @@ pub struct Status {
     pub signed_in: bool,
 }
 
+/// What the console answered one of its calls with.
+pub struct ConsoleAnswer {
+    pub status: u16,
+    pub content_type: String,
+    pub body: axum::body::Bytes,
+}
+
 /// The daemon's link to the pipeline. It refreshes tokens on its own, one call at a time.
 pub struct Client {
     home: PathBuf,
@@ -435,30 +442,35 @@ impl Client {
         Ok(answer)
     }
 
-    /// One of the console's own page calls (`/api/<path>`) as the signed-in person, for Today in super.engineering.
-    /// The pipeline takes an MCP connection's token only for the calls its Today page makes, and refuses the rest.
+    /// One of the console's own calls (`/<path>`) as the signed-in person, for its web app in super.engineering: its API,
+    /// its few form posts, and the pages it frames. The pipeline takes an MCP connection's token on those and refuses
+    /// the rest, so its answer comes back as it is.
     pub async fn console(
         &self,
         method: reqwest::Method,
         path: &str,
-        body: Option<String>,
-    ) -> Result<(u16, String)> {
-        if path
+        content_type: Option<&str>,
+        body: Option<axum::body::Bytes>,
+    ) -> Result<ConsoleAnswer> {
+        // A page's own address may end in a slash (an artifact's `raw/`); no other part may be empty or climb.
+        let route = path.split('?').next().unwrap_or_default();
+        let route = route.strip_suffix('/').unwrap_or(route);
+        if route
             .split('/')
             .any(|part| part.is_empty() || part == "." || part == "..")
         {
             bail!("not a console path: {path}");
         }
-        let url = format!("{}/api/{path}", self.url);
+        let url = format!("{}/{path}", self.url);
         let send = |token: String| {
             let mut request = self
                 .http
                 .request(method.clone(), &url)
                 .bearer_auth(token)
-                .header("Accept", "application/json");
+                .header("Accept", "application/json, text/html;q=0.9, */*;q=0.8");
             if let Some(body) = &body {
                 request = request
-                    .header("Content-Type", "application/json")
+                    .header("Content-Type", content_type.unwrap_or("application/json"))
                     .body(body.clone());
             }
             request.send()
@@ -473,8 +485,16 @@ impl Client {
         {
             response = send(token).await.with_context(reach)?;
         }
-        let status = response.status().as_u16();
-        Ok((status, response.text().await.with_context(reach)?))
+        Ok(ConsoleAnswer {
+            status: response.status().as_u16(),
+            content_type: response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("application/json")
+                .to_string(),
+            body: response.bytes().await.with_context(reach)?,
+        })
     }
 
     async fn post_mcp(&self, token: &str, message: &Value) -> Result<reqwest::Response> {

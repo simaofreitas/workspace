@@ -42,8 +42,8 @@ pub fn router(daemon: Arc<Daemon>) -> Router {
         .route("/pipeline/proposed", post(propose_write))
         .route("/today/decisions", post(decide_item))
         .route("/today", get(today))
-        .route("/console/api/{*path}", get(console_call).post(console_call))
         .route("/console/picture", get(console_picture))
+        .route("/console/{*path}", get(console_call).post(console_call))
         .with_state(daemon)
 }
 
@@ -310,7 +310,8 @@ async fn console_call(
     method: axum::http::Method,
     Path(path): Path<String>,
     RawQuery(query): RawQuery,
-    body: String,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
 ) -> Response {
     let path = match query {
         Some(query) => format!("{path}?{query}"),
@@ -321,12 +322,19 @@ async fn console_call(
     } else {
         reqwest::Method::GET
     };
+    let content_type = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok());
     let body = (!body.is_empty()).then_some(body);
-    match daemon.pipeline.console(method, &path, body).await {
-        Ok((status, text)) => (
-            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
-            [(axum::http::header::CONTENT_TYPE, "application/json")],
-            text,
+    match daemon
+        .pipeline
+        .console(method, &path, content_type, body)
+        .await
+    {
+        Ok(answer) => (
+            StatusCode::from_u16(answer.status).unwrap_or(StatusCode::BAD_GATEWAY),
+            [(axum::http::header::CONTENT_TYPE, answer.content_type)],
+            answer.body,
         )
             .into_response(),
         Err(error) => ApiError(StatusCode::BAD_GATEWAY, format!("{error:#}")).into_response(),
@@ -352,35 +360,61 @@ struct PictureQuery {
     url: String,
 }
 
-/// A picture as a `data:` URL. Super's HTML pages run offline, so an `<img>` there can't load it from the web.
-async fn console_picture(Query(query): Query<PictureQuery>) -> Answer<serde_json::Value> {
+/// A picture as a `data:` URL. Super's HTML pages run offline, so an `<img>` there can't load it from the web. One on the
+/// pipeline's own site, such as an artifact's thumbnail, comes as the signed-in person.
+async fn console_picture(
+    State(daemon): State<Arc<Daemon>>,
+    Query(query): Query<PictureQuery>,
+) -> Answer<serde_json::Value> {
     let refused = |why: String| ApiError(StatusCode::BAD_REQUEST, why);
+    let unreachable = |why: String| ApiError(StatusCode::BAD_GATEWAY, why);
     let url = reqwest::Url::parse(&query.url).map_err(|_| refused("not a link".into()))?;
-    if url.scheme() != "https" || !url.host_str().is_some_and(|h| PICTURE_HOSTS.contains(&h)) {
-        return Err(refused(format!(
-            "pictures come only from {}",
-            PICTURE_HOSTS.join(", ")
-        )));
+    let pipeline = reqwest::Url::parse(&daemon.pipeline.status().url).ok();
+    let own = pipeline.is_some_and(|p| p.origin() == url.origin());
+    let (kind, bytes) = if own {
+        let path = &query.url[url.origin().ascii_serialization().len() + 1..];
+        let answer = daemon
+            .pipeline
+            .console(reqwest::Method::GET, path, None, None)
+            .await
+            .map_err(|e| unreachable(format!("{e:#}")))?;
+        if answer.status != 200 {
+            return Err(unreachable(format!(
+                "the pipeline answered {}",
+                answer.status
+            )));
+        }
+        (answer.content_type, answer.body)
+    } else {
+        if url.scheme() != "https" || !url.host_str().is_some_and(|h| PICTURE_HOSTS.contains(&h)) {
+            return Err(refused(format!(
+                "pictures come only from the pipeline and {}",
+                PICTURE_HOSTS.join(", ")
+            )));
+        }
+        let response = reqwest::get(url)
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| unreachable(format!("{e:#}")))?;
+        let kind = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        (
+            kind,
+            response
+                .bytes()
+                .await
+                .map_err(|e| unreachable(format!("{e:#}")))?,
+        )
+    };
+    if !kind.starts_with("image/") {
+        return Err(unreachable("not a picture".into()));
     }
-    let unreachable =
-        |error: reqwest::Error| ApiError(StatusCode::BAD_GATEWAY, format!("{error:#}"));
-    let response = reqwest::get(url)
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(unreachable)?;
-    let kind = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .filter(|v| v.starts_with("image/"))
-        .map(str::to_string)
-        .ok_or_else(|| ApiError(StatusCode::BAD_GATEWAY, "not a picture".into()))?;
-    let bytes = response.bytes().await.map_err(unreachable)?;
     if bytes.len() > LARGEST_PICTURE {
-        return Err(ApiError(
-            StatusCode::BAD_GATEWAY,
-            "picture too large".into(),
-        ));
+        return Err(unreachable("picture too large".into()));
     }
     use base64::Engine;
     let data = base64::engine::general_purpose::STANDARD.encode(&bytes);

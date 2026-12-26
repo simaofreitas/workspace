@@ -5,5 +5,5 @@
   "icon": "inbox",
   "opens": "sidebar",
   "html": "index.html",
-  "permissions": ["app.read", "app.ui", "network"]
+  "permissions": ["app.read", "app.ui", "network", "storage"]
 }

@@ -1,6 +1,6 @@
-// What the console's web app expects from its own site, given by super.engineering instead: its `/api` calls go to the
-// workbench daemon, which makes them as the signed-in person; its own pages open in a Super tab; links elsewhere open in
-// the browser. This module runs before the console's, so the router starts on the page asked for.
+// What the console's web app expects from its own site, given by super.engineering instead: its calls and the pages it
+// frames go to the workbench daemon, which makes them as the signed-in person; its own pages open in a Super tab; links
+// elsewhere open in the browser. This module runs before the console's, so the router starts on the page asked for.
 
 import { isPage } from '@pipeline/url';
 
@@ -18,6 +18,7 @@ declare global {
     open(placement: 'tab' | 'pane' | 'dialog' | 'sidebar' | 'pip', props?: unknown, options?: { title?: string }): Promise<unknown>;
     setTitle(title: string): Promise<void>;
     theme(): Record<string, string>;
+    storage: { get(key: string): Promise<any>; set(key: string, value: unknown): Promise<void> };
     app: {
       run(command: string, args?: Record<string, unknown>): Promise<any>;
       on(event: string, fn: (payload: unknown) => void): void;
@@ -40,17 +41,17 @@ export function consoleUrl(path = ''): string {
 
 const browserFetch = window.fetch.bind(window);
 
-// Super runs at most four fetches at once for an extension and refuses the rest outright, so they wait their turn here,
-// one slot left for the page's own work.
+// Super runs at most four fetches and storage calls at once for an extension and refuses the rest outright, so they wait
+// their turn here, one slot left for the page's own work.
 const MOST_AT_ONCE = 3;
 let running = 0;
 const waiting: (() => void)[] = [];
 
-async function call(url: string, options?: Parameters<typeof sc.fetch>[1]) {
+export async function limited<T>(work: () => Promise<T>): Promise<T> {
   if (running >= MOST_AT_ONCE) await new Promise<void>((go) => waiting.push(go));
   else running++;
   try {
-    return await sc.fetch(url, options);
+    return await work();
   } finally {
     const next = waiting.shift();
     if (next) next();
@@ -58,13 +59,42 @@ async function call(url: string, options?: Parameters<typeof sc.fetch>[1]) {
   }
 }
 
+function call(url: string, options?: Parameters<typeof sc.fetch>[1]) {
+  return limited(() => sc.fetch(url, options));
+}
+
+/** The console path a URL names (one of its own, or a path on this page's origin, which stands in for it), else null. */
+function consoleTarget(url: string): string | null {
+  if (!url || url.startsWith('data:') || url.startsWith('blob:') || url.startsWith('about:')) return null;
+  const at = new URL(url, window.location.href);
+  if (at.origin !== window.location.origin && at.origin !== new URL(console_).origin) return null;
+  return `${at.pathname}${at.search}`;
+}
+
+// What a fetch sends, as text: the console posts JSON, and a few forms (presence, reminders) as fields. A file can't go
+// through Super's fetch, so a form's files are left out.
+function sent(init?: RequestInit): { body?: string; type?: string } {
+  const body = init?.body;
+  const given = new Headers(init?.headers).get('content-type') ?? undefined;
+  if (body == null) return {};
+  if (typeof body === 'string') return { body, type: given ?? 'text/plain;charset=UTF-8' };
+  if (body instanceof URLSearchParams) return { body: body.toString(), type: 'application/x-www-form-urlencoded' };
+  if (body instanceof FormData) {
+    const fields = new URLSearchParams();
+    for (const [name, value] of body) if (typeof value === 'string') fields.append(name, value);
+    return { body: fields.toString(), type: 'application/x-www-form-urlencoded' };
+  }
+  return {};
+}
+
 window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
   const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-  if (!url.startsWith('/api/')) return browserFetch(input, init);
-  const body = typeof init?.body === 'string' ? init.body : undefined;
-  const answer = await call(`${CORE}/console${url}`, {
+  const target = consoleTarget(url);
+  if (!target) return browserFetch(input, init);
+  const { body, type } = sent(init);
+  const answer = await call(`${CORE}/console${target}`, {
     method: init?.method ?? 'GET',
-    headers: body ? { 'content-type': 'application/json' } : {},
+    headers: type ? { 'content-type': type } : {},
     body,
   });
   const empty = answer.status === 204 || answer.status === 304;
@@ -81,9 +111,22 @@ export function consolePath(href: string): string | null {
   return `${url.pathname}${url.search}${url.hash}`;
 }
 
-/** Opens a console page in a Super tab, where the whole console is. */
+// A Workbench tab on screen says so here every second or so, and takes the page a sidebar link asks for (main.tsx). Super
+// has no way to bring a tab forward or reach it, so only a tab already showing can take one; else a new tab opens.
+export const SHOWN = 'shown-tab';
+export const ASKED = 'asked-page';
+const SHOWN_WITHIN_MS = 3500;
+
+/** Opens a console page where the whole console is: the Workbench tab on screen, or a new one. */
 export function openTab(path: string): void {
-  void sc.open('tab', { path }, { title: 'Pipeline' });
+  void (async () => {
+    const shown = await limited(() => sc.storage.get(SHOWN)).catch(() => null);
+    if (shown && Date.now() - shown.at < SHOWN_WITHIN_MS) {
+      await limited(() => sc.storage.set(ASKED, { path, at: Date.now() }));
+      return;
+    }
+    await sc.open('tab', { path }, { title: 'Pipeline' });
+  })();
 }
 
 // A link to anywhere but the console (Slack, Linear, GitHub) opens in the browser. A console page opens in a tab from the
@@ -182,22 +225,56 @@ function pictureOf(url: string): Promise<string> {
 
 function bring(image: HTMLImageElement) {
   const src = image.getAttribute('src') ?? '';
-  if (!/^https?:\/\//.test(src)) return;
+  const own = consoleTarget(src);
+  const from = own ? consoleUrl(own) : /^https?:\/\//.test(src) ? src : null;
+  if (!from) return;
   image.style.visibility = 'hidden';
-  void pictureOf(src).then((data) => {
+  void pictureOf(from).then((data) => {
     if (image.getAttribute('src') !== src || !data) return;
-    image.onerror = () => console.warn(`workbench: a picture from ${new URL(src).host} came back but didn't draw`);
+    image.onerror = () => console.warn(`workbench: a picture from ${new URL(from).host} came back but didn't draw`);
     image.onload = () => (image.style.visibility = '');
     image.src = data;
   });
 }
 
+// A page the console frames (an artifact, a design) is one of its own: the daemon brings its HTML, which the frame shows
+// in place (srcdoc wins over src), its links and files named from where it lives. Files it loads beside it can't come.
+function frame(iframe: HTMLIFrameElement) {
+  const src = iframe.getAttribute('src') ?? '';
+  const own = consoleTarget(src);
+  if (!own || iframe.dataset.brought === src) return;
+  iframe.dataset.brought = src;
+  void call(`${CORE}/console${own}`).then(
+    (answer) => {
+      if (iframe.getAttribute('src') !== src) return;
+      iframe.srcdoc =
+        answer.status === 200
+          ? based(answer.body, consoleUrl(own))
+          : `<p style="font:13px system-ui;color:#888;padding:16px">This page didn't load (${answer.status}).</p>`;
+    },
+    (error) => console.warn(`workbench: a framed page didn't come: ${error}`)
+  );
+}
+
+/** The page with a <base> inside its head, so a doctype before it still keeps the page out of quirks mode. */
+function based(html: string, url: string): string {
+  const base = `<base href="${url.replace(/"/g, '&quot;')}">`;
+  const head = /<head(\s[^>]*)?>/i.exec(html);
+  return head ? html.replace(head[0], head[0] + base) : base + html;
+}
+
+function look(node: Node) {
+  if (node instanceof HTMLImageElement) bring(node);
+  else if (node instanceof HTMLIFrameElement) frame(node);
+  else if (node instanceof Element) {
+    node.querySelectorAll('img').forEach(bring);
+    node.querySelectorAll('iframe').forEach(frame);
+  }
+}
+
 new MutationObserver((changes) => {
   for (const change of changes) {
-    if (change.type === 'attributes' && change.target instanceof HTMLImageElement) bring(change.target);
-    for (const node of change.addedNodes) {
-      if (node instanceof HTMLImageElement) bring(node);
-      else if (node instanceof Element) node.querySelectorAll('img').forEach(bring);
-    }
+    if (change.type === 'attributes') look(change.target);
+    for (const node of change.addedNodes) look(node);
   }
 }).observe(document.documentElement, { subtree: true, childList: true, attributes: true, attributeFilter: ['src'] });

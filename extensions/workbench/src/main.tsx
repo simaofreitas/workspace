@@ -15,7 +15,7 @@ import { createRoot } from 'react-dom/client';
 import { ROW_READS, keepExpected } from '@pipeline/optimistic';
 import { queryClient } from '@pipeline/queries';
 import { router } from '@pipeline/router';
-import { inSidebar, readConsoleUrl } from './host';
+import { ASKED, SHOWN, inSidebar, limited, readConsoleUrl } from './host';
 import { Sidebar } from './Sidebar';
 
 void readConsoleUrl();
@@ -35,6 +35,22 @@ function sidebarRouter() {
 }
 
 if (!inSidebar) {
+  // While on screen, this tab says so, and goes to the page a sidebar link asks for (host.ts openTab).
+  let taken = Date.now();
+  const watch = async () => {
+    if (document.visibilityState !== 'visible') return;
+    await limited(() => sc.storage.set(SHOWN, { at: Date.now() }));
+    const asked = await limited(() => sc.storage.get(ASKED));
+    if (asked && asked.at > taken && typeof asked.path === 'string') {
+      taken = asked.at;
+      void router.navigate({ href: asked.path });
+    }
+  };
+  const keepWatching = () => void watch().catch((error) => console.warn(`workbench: ${error}`));
+  window.setInterval(keepWatching, 1000);
+  document.addEventListener('visibilitychange', keepWatching);
+  keepWatching();
+
   // A tab is named after the page it shows, by the page's own heading.
   router.subscribe('onRendered', () => {
     const heading = document.querySelector('main h1')?.textContent?.trim();
