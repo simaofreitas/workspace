@@ -8,7 +8,8 @@ import { defineConfig, type Plugin } from 'vite';
 // The pipeline's own Today components, drawn in super.engineering. They are read from a product-pipeline checkout
 // (PIPELINE, else the one beside this repository), so the page stays the console's page.
 const here = path.dirname(fileURLToPath(import.meta.url));
-const pipeline = path.resolve(process.env.PIPELINE ?? path.join(here, '../../../product-pipeline'));
+// The real path, since Vite names imported files by theirs (a temporary folder is behind /var -> /private/var).
+const pipeline = fs.realpathSync(path.resolve(process.env.PIPELINE ?? path.join(here, '../../../product-pipeline')));
 const web = path.join(pipeline, 'web/src');
 
 // The console's Tailwind entry names Tailwind by package, which only resolves from here, and Tailwind must read the

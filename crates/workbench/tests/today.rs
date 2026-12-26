@@ -619,3 +619,23 @@ async fn the_consoles_page_calls_go_through_with_the_persons_sign_in() {
         ]
     );
 }
+
+#[tokio::test]
+async fn a_picture_comes_only_from_the_peoples_picture_hosts() {
+    let (base, _fake) = fake_pipeline(vec![]).await;
+    let home = tempfile::tempdir().unwrap();
+    let (url, _daemon) = daemon_for(&base, home.path(), true).await;
+    for asked in [
+        format!("{base}/me.png"),
+        "http://lh3.googleusercontent.com/a/x".into(),
+        "nonsense".into(),
+    ] {
+        let answer = reqwest::Client::new()
+            .get(format!("{url}/console/picture"))
+            .query(&[("url", asked.as_str())])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(answer.status().as_u16(), 400, "{asked}");
+    }
+}

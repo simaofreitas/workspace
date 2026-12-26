@@ -43,6 +43,7 @@ pub fn router(daemon: Arc<Daemon>) -> Router {
         .route("/today/decisions", post(decide_item))
         .route("/today", get(today))
         .route("/console/api/{*path}", get(console_call).post(console_call))
+        .route("/console/picture", get(console_picture))
         .with_state(daemon)
 }
 
@@ -330,6 +331,57 @@ async fn console_call(
             .into_response(),
         Err(error) => ApiError(StatusCode::BAD_GATEWAY, format!("{error:#}")).into_response(),
     }
+}
+
+/// Where the console's people pictures come from: Google sign-in photos, and GitHub and Slack avatars.
+const PICTURE_HOSTS: &[&str] = &[
+    "lh3.googleusercontent.com",
+    "avatars.githubusercontent.com",
+    "ca.slack-edge.com",
+    "secure.gravatar.com",
+];
+const LARGEST_PICTURE: usize = 1 << 20;
+
+#[derive(Deserialize)]
+struct PictureQuery {
+    url: String,
+}
+
+/// A person's picture as a `data:` URL. Super's HTML pages run offline, so an `<img>` there can't load it from the web.
+async fn console_picture(Query(query): Query<PictureQuery>) -> Answer<serde_json::Value> {
+    let refused = |why: String| ApiError(StatusCode::BAD_REQUEST, why);
+    let url = reqwest::Url::parse(&query.url).map_err(|_| refused("not a link".into()))?;
+    if url.scheme() != "https" || !url.host_str().is_some_and(|h| PICTURE_HOSTS.contains(&h)) {
+        return Err(refused(format!(
+            "pictures come only from {}",
+            PICTURE_HOSTS.join(", ")
+        )));
+    }
+    let unreachable =
+        |error: reqwest::Error| ApiError(StatusCode::BAD_GATEWAY, format!("{error:#}"));
+    let response = reqwest::get(url)
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(unreachable)?;
+    let kind = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| v.starts_with("image/"))
+        .map(str::to_string)
+        .ok_or_else(|| ApiError(StatusCode::BAD_GATEWAY, "not a picture".into()))?;
+    let bytes = response.bytes().await.map_err(unreachable)?;
+    if bytes.len() > LARGEST_PICTURE {
+        return Err(ApiError(
+            StatusCode::BAD_GATEWAY,
+            "picture too large".into(),
+        ));
+    }
+    use base64::Engine;
+    let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Ok(Json(
+        serde_json::json!({ "data": format!("data:{kind};base64,{data}") }),
+    ))
 }
 
 /// What waits on the person, what runs and what is new, read live from the pipeline. Read-only. A source that can't
