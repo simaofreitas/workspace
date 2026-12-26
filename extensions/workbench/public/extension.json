@@ -1,0 +1,9 @@
+{
+  "id": "workbench",
+  "name": "Workbench",
+  "description": "The product pipeline in super.engineering: Today and the selected branch's review in the sidebar, the whole console in a tab",
+  "icon": "inbox",
+  "opens": "sidebar",
+  "html": "index.html",
+  "permissions": ["app.read", "app.ui", "network"]
+}

@@ -1,9 +1,0 @@
-{
-  "id": "workbench-next",
-  "name": "Workbench (new)",
-  "description": "The pipeline's own Today, worked through in super.engineering",
-  "icon": "inbox",
-  "opens": "sidebar",
-  "html": "index.html",
-  "permissions": ["network"]
-}
