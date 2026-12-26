@@ -4,6 +4,7 @@ import '@tokens';
 import './generated/tailwind.css';
 import '@pipeline/styles.css';
 import '@pipeline/charts.css';
+import './console-files';
 import './super.css';
 
 import { StrictMode } from 'react';

@@ -11,7 +11,7 @@ if [ -z "${PIPELINE:-}" ]; then
   git -C "$repo" fetch -q origin
   PIPELINE="$(mktemp -d)"
   trap 'rm -rf "$PIPELINE"' EXIT
-  git -C "$repo" archive "$ref" web/src src/product_pipeline/templates/console/tokens.css | tar -x -C "$PIPELINE"
+  git -C "$repo" archive "$ref" web/src src/product_pipeline/templates | tar -x -C "$PIPELINE"
   echo "Building from product-pipeline $(git -C "$repo" rev-parse --short "$ref")"
 fi
 export PIPELINE

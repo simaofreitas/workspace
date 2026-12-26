@@ -34,7 +34,13 @@ function fromThePipeline(): Plugin {
 
 export default defineConfig({
   base: './',
-  resolve: { alias: { '@pipeline': web, '@tokens': path.join(pipeline, 'src/product_pipeline/templates/console/tokens.css') } },
+  resolve: {
+    alias: {
+      '@pipeline': web,
+      '@templates': path.join(pipeline, 'src/product_pipeline/templates'),
+      '@tokens': path.join(pipeline, 'src/product_pipeline/templates/console/tokens.css'),
+    },
+  },
   plugins: [fromThePipeline(), react(), tailwindcss()],
   server: { fs: { allow: [here, pipeline] } },
   // One classic script and one stylesheet beside index.html, as Super's own HTML extensions load them: its private origin
