@@ -333,21 +333,26 @@ async fn console_call(
     }
 }
 
-/// Where the console's people pictures come from: Google sign-in photos, and GitHub and Slack avatars.
+/// Where the console's pictures come from: Google sign-in photos, GitHub and Slack avatars, and the screenshots in pull
+/// requests, which GitHub serves through its image proxy and attachment hosts.
 const PICTURE_HOSTS: &[&str] = &[
     "lh3.googleusercontent.com",
     "avatars.githubusercontent.com",
     "ca.slack-edge.com",
     "secure.gravatar.com",
+    "camo.githubusercontent.com",
+    "user-images.githubusercontent.com",
+    "private-user-images.githubusercontent.com",
 ];
-const LARGEST_PICTURE: usize = 1 << 20;
+/// A data URL is a third larger than its picture, and Super takes at most 8 MiB in one answer.
+const LARGEST_PICTURE: usize = 5 << 20;
 
 #[derive(Deserialize)]
 struct PictureQuery {
     url: String,
 }
 
-/// A person's picture as a `data:` URL. Super's HTML pages run offline, so an `<img>` there can't load it from the web.
+/// A picture as a `data:` URL. Super's HTML pages run offline, so an `<img>` there can't load it from the web.
 async fn console_picture(Query(query): Query<PictureQuery>) -> Answer<serde_json::Value> {
     let refused = |why: String| ApiError(StatusCode::BAD_REQUEST, why);
     let url = reqwest::Url::parse(&query.url).map_err(|_| refused("not a link".into()))?;
