@@ -14,6 +14,8 @@ use workbench::store::Store;
 #[derive(Default)]
 struct Fake {
     called: Vec<String>,
+    /// Each console page call: its method, path, bearer and body.
+    console: Vec<(String, String, String, String)>,
     /// Tools that answer with an error, as list_changes does for someone without a GitHub login on Reviews.
     refuse: Vec<&'static str>,
 }
@@ -29,9 +31,39 @@ async fn fake_pipeline(refuse: Vec<&'static str>) -> (String, Shared) {
     }));
     let router = Router::new()
         .route("/mcp", post(mcp))
+        .route("/api/{*path}", axum::routing::any(console_page))
         .with_state(fake.clone());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     (base, fake)
+}
+
+async fn console_page(
+    State(fake): State<Shared>,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+    body: String,
+) -> (axum::http::StatusCode, Json<Value>) {
+    let bearer = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let path = uri.path_and_query().unwrap().to_string();
+    fake.lock()
+        .unwrap()
+        .console
+        .push((method.to_string(), path.clone(), bearer, body));
+    if path.starts_with("/api/lists/signals") {
+        return (
+            axum::http::StatusCode::UNAUTHORIZED,
+            Json(json!({ "detail": "Not signed in" })),
+        );
+    }
+    (
+        axum::http::StatusCode::OK,
+        Json(json!({ "briefing": { "left": 2 } })),
+    )
 }
 
 async fn mcp(State(fake): State<Shared>, Json(message): Json<Value>) -> Json<Value> {
@@ -521,5 +553,69 @@ async fn reads_run_at_once_and_each_tool_must_be_what_it_says() {
             .as_str()
             .unwrap()
             .contains("no tool called delete_everything")
+    );
+}
+
+#[tokio::test]
+async fn the_consoles_page_calls_go_through_with_the_persons_sign_in() {
+    let (base, fake) = fake_pipeline(vec![]).await;
+    let home = tempfile::tempdir().unwrap();
+    let (url, _daemon) = daemon_for(&base, home.path(), true).await;
+    let http = reqwest::Client::new();
+
+    let read = http
+        .get(format!("{url}/console/api/today?fresh=1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(read.status().as_u16(), 200);
+    assert_eq!(
+        read.json::<Value>().await.unwrap(),
+        json!({ "briefing": { "left": 2 } })
+    );
+    let marked = http
+        .post(format!("{url}/console/api/today"))
+        .body(r#"{"action":"done","item":"review:SOL-1"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(marked.status().as_u16(), 200);
+    // The pipeline's own refusal comes back as it is.
+    let refused = http
+        .get(format!("{url}/console/api/lists/signals"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status().as_u16(), 401);
+    let climbing = http
+        .get(format!("{url}/console/api/today/%2E%2E/%2E%2E/mcp"))
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(climbing.status().as_u16(), 200);
+
+    let calls = fake.lock().unwrap().console.clone();
+    assert_eq!(
+        calls,
+        [
+            (
+                "GET".into(),
+                "/api/today?fresh=1".into(),
+                "Bearer mcp_at_0".into(),
+                String::new()
+            ),
+            (
+                "POST".into(),
+                "/api/today".into(),
+                "Bearer mcp_at_0".into(),
+                r#"{"action":"done","item":"review:SOL-1"}"#.into()
+            ),
+            (
+                "GET".into(),
+                "/api/lists/signals".into(),
+                "Bearer mcp_at_0".into(),
+                String::new()
+            ),
+        ]
     );
 }

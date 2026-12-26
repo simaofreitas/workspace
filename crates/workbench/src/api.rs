@@ -5,7 +5,7 @@
 use crate::daemon::{Daemon, Shipped, StartThread};
 use crate::pipeline::{Decision, proposed};
 use crate::schema::{Artifact, Event, PipelineWrite, Session, Thread};
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, RawQuery, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -42,6 +42,7 @@ pub fn router(daemon: Arc<Daemon>) -> Router {
         .route("/pipeline/proposed", post(propose_write))
         .route("/today/decisions", post(decide_item))
         .route("/today", get(today))
+        .route("/console/api/{*path}", get(console_call).post(console_call))
         .with_state(daemon)
 }
 
@@ -299,6 +300,36 @@ async fn decide_item(
         tell_the_agent(&daemon, id);
     }
     Ok(Json(serde_json::json!({ "done": done? })))
+}
+
+/// The pipeline's own page calls, made as the signed-in person: how Today in super.engineering draws the console's Today
+/// without holding a sign-in itself. The pipeline's answer goes back as it is.
+async fn console_call(
+    State(daemon): State<Arc<Daemon>>,
+    method: axum::http::Method,
+    Path(path): Path<String>,
+    RawQuery(query): RawQuery,
+    body: String,
+) -> Response {
+    let path = match query {
+        Some(query) => format!("{path}?{query}"),
+        None => path,
+    };
+    let method = if method == axum::http::Method::POST {
+        reqwest::Method::POST
+    } else {
+        reqwest::Method::GET
+    };
+    let body = (!body.is_empty()).then_some(body);
+    match daemon.pipeline.console(method, &path, body).await {
+        Ok((status, text)) => (
+            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            text,
+        )
+            .into_response(),
+        Err(error) => ApiError(StatusCode::BAD_GATEWAY, format!("{error:#}")).into_response(),
+    }
 }
 
 /// What waits on the person, what runs and what is new, read live from the pipeline. Read-only. A source that can't

@@ -435,6 +435,48 @@ impl Client {
         Ok(answer)
     }
 
+    /// One of the console's own page calls (`/api/<path>`) as the signed-in person, for Today in super.engineering.
+    /// The pipeline takes an MCP connection's token only for the calls its Today page makes, and refuses the rest.
+    pub async fn console(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<String>,
+    ) -> Result<(u16, String)> {
+        if path
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+        {
+            bail!("not a console path: {path}");
+        }
+        let url = format!("{}/api/{path}", self.url);
+        let send = |token: String| {
+            let mut request = self
+                .http
+                .request(method.clone(), &url)
+                .bearer_auth(token)
+                .header("Accept", "application/json");
+            if let Some(body) = &body {
+                request = request
+                    .header("Content-Type", "application/json")
+                    .body(body.clone());
+            }
+            request.send()
+        };
+        let reach = || format!("reaching the pipeline at {}", self.url);
+        let mut response = send(self.access_token(false).await?)
+            .await
+            .with_context(reach)?;
+        // A route the pipeline keeps from MCP connections refuses a fresh token too, so its answer stands.
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED
+            && let Ok(token) = self.access_token(true).await
+        {
+            response = send(token).await.with_context(reach)?;
+        }
+        let status = response.status().as_u16();
+        Ok((status, response.text().await.with_context(reach)?))
+    }
+
     async fn post_mcp(&self, token: &str, message: &Value) -> Result<reqwest::Response> {
         self.http
             .post(format!("{}/mcp", self.url))
