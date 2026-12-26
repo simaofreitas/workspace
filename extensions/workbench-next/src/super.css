@@ -1,0 +1,38 @@
+/* The console's look, on super.engineering's surfaces: its backgrounds, text and lines come from the app's theme, so the
+   page sits in the sidebar; its orange and status tones stay the console's, light or dark as the app is. */
+:root {
+  --bg: transparent;
+  --canvas: color-mix(in srgb, var(--sc-text) 4%, transparent);
+  --surface: var(--sc-surface);
+  --panel: var(--sc-background);
+  --field: var(--sc-surface);
+  --fg: var(--sc-text);
+  --fg-2: var(--sc-muted);
+  --muted: var(--sc-faint);
+  --line: var(--sc-border);
+  --chip: var(--sc-hover);
+}
+:root[data-theme='light'] {
+  color-scheme: light;
+  --accent: #b8530a; --accent-soft: #ffe7d1; --accent-fg: #ffffff; --accent-ink: #a34a07; --link: #ab4a00;
+  --accent-fill: #b8530a; --accent-fill-hover: #a94e08; --accent-fill-fg: #ffffff;
+  --ok: #2c7a00; --ok-soft: #dcf5cf; --warn: #8a6100; --warn-soft: #fbecc0; --bad: #c22b2b; --bad-soft: #ffe0da;
+  --info: #2457b8; --info-soft: #dde9ff;
+}
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --accent: #f58a2e; --accent-soft: #4a2a10; --accent-fg: #1a1a1a; --accent-ink: #f58a2e; --link: #f79c4f;
+  --accent-fill: #b8530a; --accent-fill-hover: #c45d0c; --accent-fill-fg: #ffffff;
+  --ok: #7fd65a; --ok-soft: #1f3a12; --warn: #f0c64a; --warn-soft: #3d3110; --bad: #ff8a7a; --bad-soft: #451c18;
+  --info: #8db6ff; --info-soft: #18294a;
+}
+html,
+body {
+  background: transparent;
+}
+body {
+  font-size: 13px;
+}
+.super-page {
+  padding: 8px 12px 16px;
+}
