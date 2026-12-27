@@ -8,6 +8,20 @@
   </head>
   <body>
     <div id="root"></div>
+    <script>
+      // Shows what stopped Workbench from starting, instead of a blank page: Super doesn't show a page's errors.
+      addEventListener('error', function (event) {
+        var root = document.getElementById('root');
+        if (!root || root.childElementCount) return;
+        var said = document.createElement('pre');
+        said.style.cssText = 'margin:16px;white-space:pre-wrap;font:12px ui-monospace,monospace;color:#c22b2b';
+        said.textContent = "Workbench couldn't start: " + (event.error && event.error.stack || event.message);
+        root.appendChild(said);
+        try {
+          sc.fetch('http://127.0.0.1:7317/console-log', { method: 'POST', body: said.textContent });
+        } catch (ignored) {}
+      });
+    </script>
     <script src="app.js"></script>
   </body>
 </html>

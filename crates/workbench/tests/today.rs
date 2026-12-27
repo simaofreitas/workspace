@@ -722,3 +722,17 @@ async fn the_consoles_forms_and_framed_pages_come_back_as_they_are() {
         .unwrap();
     assert_eq!(thumbnail.2, "Bearer mcp_at_0");
 }
+
+#[tokio::test]
+async fn the_page_can_leave_a_report_in_the_log() {
+    let (base, _fake) = fake_pipeline(vec![]).await;
+    let home = tempfile::tempdir().unwrap();
+    let (url, _daemon) = daemon_for(&base, home.path(), true).await;
+    let answer = reqwest::Client::new()
+        .post(format!("{url}/console-log"))
+        .body("TypeError at /artifacts/x: the operation is insecure")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status().as_u16(), 204);
+}
