@@ -326,8 +326,11 @@ function bring(image: HTMLImageElement) {
   });
 }
 
-// A page the console frames (an artifact, a design) is one of its own: the daemon brings its HTML, which the frame shows
-// in place (srcdoc wins over src), its links and files named from where it lives. Files it loads beside it can't come.
+// A page the console frames (an artifact, a design) is one of its own: the daemon brings its HTML, which the frame then
+// loads from a blob, its links and files named from where it lives. A frame whose src failed doesn't load a srcdoc set
+// afterwards in WebKit, while a new src always loads. Files it loads beside it can't come.
+const blobs = new WeakMap<HTMLIFrameElement, string>();
+
 function frame(iframe: HTMLIFrameElement) {
   const src = iframe.getAttribute('src') ?? '';
   const own = consoleTarget(src);
@@ -336,12 +339,17 @@ function frame(iframe: HTMLIFrameElement) {
   void call(`${CORE}/console${own}`).then(
     (answer) => {
       if (iframe.getAttribute('src') !== src) return;
-      iframe.srcdoc =
+      const html =
         answer.status === 200
           ? based(answer.body, consoleUrl(own))
           : `<p style="font:13px system-ui;color:#888;padding:16px">This page didn't load (${answer.status}).</p>`;
+      const was = blobs.get(iframe);
+      if (was) URL.revokeObjectURL(was);
+      const blob = URL.createObjectURL(new Blob([html], { type: 'text/html' }));
+      blobs.set(iframe, blob);
+      iframe.setAttribute('src', blob);
     },
-    (error) => console.warn(`workbench: a framed page didn't come: ${error}`)
+    (error) => report(`a framed page didn't come: ${error}`)
   );
 }
 
