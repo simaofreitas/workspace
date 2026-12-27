@@ -26,6 +26,54 @@ declare global {
   };
 }
 
+// Super's pages live on a private origin, where WebKit refuses what needs a web origin with "The operation is insecure".
+// A live stream can't come through Super anyway, and without EventSource the console reads its comments every few
+// seconds instead (artifact/Comments.tsx). Storage and cookies the console only keeps small things in (folded panels,
+// drafts, a sidebar choice), so where they're refused they last as long as the page.
+Object.defineProperty(window, 'EventSource', { value: undefined, configurable: true, writable: true });
+
+function refused(read: () => unknown): boolean {
+  try {
+    read();
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+function memoryStorage(): Storage {
+  const kept = new Map<string, string>();
+  return {
+    get length() {
+      return kept.size;
+    },
+    key: (index) => [...kept.keys()][index] ?? null,
+    getItem: (key) => kept.get(key) ?? null,
+    setItem: (key, value) => void kept.set(key, String(value)),
+    removeItem: (key) => void kept.delete(key),
+    clear: () => kept.clear(),
+  };
+}
+
+for (const name of ['localStorage', 'sessionStorage'] as const) {
+  if (refused(() => window[name].getItem('workbench'))) {
+    Object.defineProperty(window, name, { value: memoryStorage(), configurable: true });
+  }
+}
+
+if (refused(() => document.cookie)) {
+  const jar = new Map<string, string>();
+  Object.defineProperty(document, 'cookie', {
+    configurable: true,
+    get: () => [...jar].map(([name, value]) => `${name}=${value}`).join('; '),
+    set: (cookie: string) => {
+      const [pair] = cookie.split(';');
+      const at = pair.indexOf('=');
+      if (at > 0) jar.set(pair.slice(0, at).trim(), pair.slice(at + 1).trim());
+    },
+  });
+}
+
 /** The sidebar shows Today and the selected branch's review; any other copy (a tab, a pane, PiP) is the whole console. */
 export const inSidebar = sc.context.placement === 'sidebar';
 

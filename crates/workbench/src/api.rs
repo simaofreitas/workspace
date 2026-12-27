@@ -43,7 +43,7 @@ pub fn router(daemon: Arc<Daemon>) -> Router {
         .route("/today/decisions", post(decide_item))
         .route("/today", get(today))
         .route("/console/picture", get(console_picture))
-        .route("/console/{*path}", get(console_call).post(console_call))
+        .route("/console/{*path}", axum::routing::any(console_call))
         .with_state(daemon)
 }
 
@@ -317,10 +317,9 @@ async fn console_call(
         Some(query) => format!("{path}?{query}"),
         None => path,
     };
-    let method = if method == axum::http::Method::POST {
-        reqwest::Method::POST
-    } else {
-        reqwest::Method::GET
+    // The console also puts and deletes (an artifact's tags, its parent, the page itself).
+    let Ok(method) = reqwest::Method::from_bytes(method.as_str().as_bytes()) else {
+        return ApiError(StatusCode::METHOD_NOT_ALLOWED, format!("no {method}")).into_response();
     };
     let content_type = headers
         .get(axum::http::header::CONTENT_TYPE)
