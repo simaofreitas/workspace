@@ -701,8 +701,20 @@ async fn the_consoles_forms_and_framed_pages_come_back_as_they_are() {
         .unwrap();
     assert_eq!(picture["data"], "data:image/jpeg;base64,/9j/", "{picture}");
 
+    let removed = http
+        .delete(format!("{url}/console/api/artifacts/pedro/plan"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(removed.status().as_u16(), 200);
+
     let fake = fake.lock().unwrap();
     assert_eq!(fake.forms, ["/remind"]);
+    assert!(
+        fake.console
+            .iter()
+            .any(|c| c.0 == "DELETE" && c.1 == "/api/artifacts/pedro/plan")
+    );
     let thumbnail = fake
         .console
         .iter()
