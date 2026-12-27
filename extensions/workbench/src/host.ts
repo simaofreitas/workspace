@@ -26,11 +26,56 @@ declare global {
   };
 }
 
+// Super shows a page's errors to nobody, so they go to the workbench daemon's log (~/.workbench/daemon.log), once each.
+const reported = new Set<string>();
+function report(what: string) {
+  if (reported.has(what) || reported.size >= 30) return;
+  reported.add(what);
+  sc.fetch('http://127.0.0.1:7317/console-log', { method: 'POST', body: `${window.location.pathname}: ${what}` }).catch(() => {});
+}
+addEventListener('error', (event) => report(`${event.error?.stack ?? event.message}`));
+addEventListener('unhandledrejection', (event) => report(`unhandled: ${event.reason?.stack ?? event.reason}`));
+const consoleError = console.error.bind(console);
+console.error = (...said: unknown[]) => {
+  report(said.map((part) => (part instanceof Error ? part.stack ?? part.message : String(part))).join(' '));
+  consoleError(...said);
+};
+
 // Super's pages live on a private origin, where WebKit refuses what needs a web origin with "The operation is insecure".
 // A live stream can't come through Super anyway, and without EventSource the console reads its comments every few
 // seconds instead (artifact/Comments.tsx). Storage and cookies the console only keeps small things in (folded panels,
 // drafts, a sidebar choice), so where they're refused they last as long as the page.
-Object.defineProperty(window, 'EventSource', { value: undefined, configurable: true, writable: true });
+// Each stand-in is tried on its own: WebKit keeps some of these fixed on the window, and one it won't let go of must not
+// stop the page from starting.
+function replace(target: object, name: string, property: PropertyDescriptor) {
+  try {
+    Object.defineProperty(target, name, { configurable: true, ...property });
+  } catch (error) {
+    report(`${name} stays as Super gives it: ${error}`);
+  }
+}
+
+replace(window, 'EventSource', { value: undefined, writable: true });
+if (typeof window.EventSource !== 'undefined') {
+  try {
+    (window as { EventSource?: unknown }).EventSource = undefined;
+  } catch (error) {
+    report(`EventSource stays: ${error}`);
+  }
+}
+
+// The console registers a service worker for its installed app, which a page in Super has no use for, and a private
+// origin may refuse even reading navigator.serviceWorker. A stand-in that never registers takes its place.
+replace(navigator, 'serviceWorker', {
+  value: {
+    register: () => Promise.reject(new Error('not in Super')),
+    ready: new Promise(() => {}),
+    getRegistration: async () => undefined,
+    getRegistrations: async () => [],
+    addEventListener() {},
+    removeEventListener() {},
+  },
+});
 
 function refused(read: () => unknown): boolean {
   try {
@@ -56,15 +101,12 @@ function memoryStorage(): Storage {
 }
 
 for (const name of ['localStorage', 'sessionStorage'] as const) {
-  if (refused(() => window[name].getItem('workbench'))) {
-    Object.defineProperty(window, name, { value: memoryStorage(), configurable: true });
-  }
+  if (refused(() => window[name].getItem('workbench'))) replace(window, name, { value: memoryStorage() });
 }
 
 if (refused(() => document.cookie)) {
   const jar = new Map<string, string>();
-  Object.defineProperty(document, 'cookie', {
-    configurable: true,
+  replace(document, 'cookie', {
     get: () => [...jar].map(([name, value]) => `${name}=${value}`).join('; '),
     set: (cookie: string) => {
       const [pair] = cookie.split(';');
@@ -200,8 +242,7 @@ document.addEventListener(
   true
 );
 
-// The console registers a service worker so its installed app opens offline; a page in Super has no use for one.
-if (navigator.serviceWorker) navigator.serviceWorker.register = () => Promise.reject(new Error('not in Super'));
+
 
 if (!inSidebar) {
   const start = typeof sc.props?.path === 'string' && sc.props.path.startsWith('/') ? sc.props.path : '/today';

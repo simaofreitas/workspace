@@ -43,6 +43,7 @@ pub fn router(daemon: Arc<Daemon>) -> Router {
         .route("/today/decisions", post(decide_item))
         .route("/today", get(today))
         .route("/console/picture", get(console_picture))
+        .route("/console-log", post(console_log))
         .route("/console/{*path}", axum::routing::any(console_call))
         .with_state(daemon)
 }
@@ -420,6 +421,17 @@ async fn console_picture(
     Ok(Json(
         serde_json::json!({ "data": format!("data:{kind};base64,{data}") }),
     ))
+}
+
+/// The longest report a page may leave in the daemon's log.
+const LONGEST_REPORT: usize = 4000;
+
+/// A problem the Workbench page in super.engineering ran into, kept in the daemon's log: Super shows a page's errors to
+/// nobody, so this is where they can be read.
+async fn console_log(body: String) -> StatusCode {
+    let report: String = body.chars().take(LONGEST_REPORT).collect();
+    tracing::warn!(target: "workbench::page", "{report}");
+    StatusCode::NO_CONTENT
 }
 
 /// What waits on the person, what runs and what is new, read live from the pipeline. Read-only. A source that can't
