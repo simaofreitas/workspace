@@ -250,10 +250,11 @@ if (!inSidebar) {
 }
 
 /** Follows super.engineering's light or dark theme, which the console's colours read from `prefers-color-scheme`. */
+// By its text, which is always opaque: a translucent theme's background can be fully transparent black.
 function followTheme() {
-  const background = sc.theme().background ?? '#ffffff';
-  const [r, g, b] = [1, 3, 5].map((i) => Number.parseInt(background.slice(i, i + 2), 16));
-  document.documentElement.dataset.theme = 0.2126 * r + 0.7152 * g + 0.0722 * b < 128 ? 'dark' : 'light';
+  const text = sc.theme().text ?? '#000000';
+  const [r, g, b] = [1, 3, 5].map((i) => Number.parseInt(text.slice(i, i + 2), 16));
+  document.documentElement.dataset.theme = 0.2126 * r + 0.7152 * g + 0.0722 * b < 128 ? 'light' : 'dark';
 }
 
 followTheme();
