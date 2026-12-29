@@ -1,6 +1,7 @@
 /* The console's look, on super.engineering's surfaces: its backgrounds, text and lines come from the app's theme, so the
    page sits in the sidebar; its orange and status tones stay the console's, light or dark as the app is. Menus, popovers
-   and dialogs (--panel) keep the console's solid fill: the app's background is see-through in its translucent themes. */
+   and dialogs (--panel), and the page menu of a narrow page, keep the console's solid fill: the app's background is
+   see-through in its translucent themes. */
 :root {
   --bg: transparent;
   --canvas: color-mix(in srgb, var(--sc-text) 4%, transparent);
@@ -37,4 +38,7 @@ body {
 }
 .super-page {
   padding: 8px 12px 16px;
+}
+body .rail.open {
+  background: var(--panel);
 }
