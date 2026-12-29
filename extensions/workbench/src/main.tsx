@@ -1,4 +1,5 @@
 import './host';
+import './pickUp';
 import '@pipeline/adopt';
 import '@tokens';
 import './generated/tailwind.css';
