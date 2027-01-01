@@ -361,12 +361,41 @@ function based(html: string, url: string): string {
   return head ? html.replace(head[0], head[0] + base) : base + html;
 }
 
+// A pull request's screen recording (a <video>, or its <source>) comes the same way as a picture, and plays from a blob,
+// which WebKit plays where a long data URL may not. The console's #t=… picks the frame it opens on.
+const played = new Map<string, Promise<string>>();
+
+function playable(from: string): Promise<string> {
+  let found = played.get(from);
+  if (!found) {
+    found = pictureOf(from).then(async (data) => (data ? URL.createObjectURL(await (await fetch(data)).blob()) : ''));
+    played.set(from, found);
+    found.then((blob) => blob || played.delete(from));
+  }
+  return found;
+}
+
+function play(media: HTMLVideoElement | HTMLSourceElement) {
+  const src = media.getAttribute('src') ?? '';
+  const [address, moment] = src.split('#');
+  const own = consoleTarget(address);
+  const from = own ? consoleUrl(own) : /^https?:\/\//.test(address) ? address : null;
+  if (!from) return;
+  void playable(from).then((blob) => {
+    if (!blob || media.getAttribute('src') !== src) return;
+    media.setAttribute('src', moment ? `${blob}#${moment}` : blob);
+    if (media instanceof HTMLSourceElement) media.parentElement instanceof HTMLVideoElement && media.parentElement.load();
+  });
+}
+
 function look(node: Node) {
   if (node instanceof HTMLImageElement) bring(node);
   else if (node instanceof HTMLIFrameElement) frame(node);
+  else if (node instanceof HTMLVideoElement || node instanceof HTMLSourceElement) play(node);
   else if (node instanceof Element) {
     node.querySelectorAll('img').forEach(bring);
     node.querySelectorAll('iframe').forEach(frame);
+    node.querySelectorAll<HTMLVideoElement | HTMLSourceElement>('video, source').forEach(play);
   }
 }
 

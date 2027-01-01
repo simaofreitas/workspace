@@ -410,8 +410,9 @@ async fn console_picture(
                 .map_err(|e| unreachable(format!("{e:#}")))?,
         )
     };
-    if !kind.starts_with("image/") {
-        return Err(unreachable("not a picture".into()));
+    // Pull requests carry screen recordings beside screenshots; both come as the pipeline's media.
+    if !kind.starts_with("image/") && !kind.starts_with("video/") {
+        return Err(unreachable("not a picture or video".into()));
     }
     if bytes.len() > LARGEST_PICTURE {
         return Err(unreachable("picture too large".into()));
