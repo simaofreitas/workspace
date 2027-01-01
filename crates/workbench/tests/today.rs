@@ -72,6 +72,13 @@ async fn console_page(
         let refused = Json(json!({ "detail": "Not signed in" }));
         return (axum::http::StatusCode::UNAUTHORIZED, refused).into_response();
     }
+    if uri.path() == "/today/media" {
+        return (
+            [(axum::http::header::CONTENT_TYPE, "video/mp4")],
+            vec![0_u8, 0, 0, 24],
+        )
+            .into_response();
+    }
     if uri.path().ends_with("/preview.jpg") {
         return (
             [(axum::http::header::CONTENT_TYPE, "image/jpeg")],
@@ -700,6 +707,23 @@ async fn the_consoles_forms_and_framed_pages_come_back_as_they_are() {
         .await
         .unwrap();
     assert_eq!(picture["data"], "data:image/jpeg;base64,/9j/", "{picture}");
+    // A pull request's screen recording comes the same way.
+    let recording: Value = http
+        .get(format!("{url}/console/picture"))
+        .query(&[(
+            "url",
+            format!("{base}/today/media?pull=Solea-AI%2Fsolea%231&url=x"),
+        )])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        recording["data"], "data:video/mp4;base64,AAAAGA==",
+        "{recording}"
+    );
 
     let removed = http
         .delete(format!("{url}/console/api/artifacts/pedro/plan"))
