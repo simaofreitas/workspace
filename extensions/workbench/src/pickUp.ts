@@ -14,6 +14,7 @@ const LABELS: Record<PickUpItem['kind'], string> = {
   opportunity: 'Opportunity',
   proposal: 'Proposal',
   signal: 'Signal',
+  finding: 'Security finding',
 };
 
 const run = (command: string, args: Record<string, unknown>) => limited(() => sc.app.run(command, args));

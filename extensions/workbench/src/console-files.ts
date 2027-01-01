@@ -26,16 +26,38 @@ const SCRIPTS: Record<string, string> = {
 // The app adds each as <script src="/next/console/<name>"> (Rail.tsx, artifact/types.ts) and some wait for its load
 // event. Such a script runs the carried copy instead, as an inline script runs when it is added, and then says loaded.
 const src = Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype, 'src')!;
+
+/** Runs the code in the script, as an inline script runs once it's in the page, then says it loaded or failed. */
+function runIn(script: HTMLScriptElement, code: Promise<string>) {
+  void code.then(
+    (text) => {
+      script.text = text;
+      const loaded = () => setTimeout(() => script.dispatchEvent(new Event('load')));
+      if (script.isConnected) return loaded();
+      new MutationObserver((_, watch) => {
+        if (!script.isConnected) return;
+        watch.disconnect();
+        loaded();
+      }).observe(document, { subtree: true, childList: true });
+    },
+    () => script.dispatchEvent(new Event('error'))
+  );
+}
+
+// Any other script the app adds from the console (Mermaid, from /assets/, for a review's diagrams) comes through the
+// daemon the same way.
+async function fromConsole(path: string): Promise<string> {
+  const answer = await fetch(path);
+  if (!answer.ok) throw new Error(`${path}: ${answer.status}`);
+  return answer.text();
+}
+
 Object.defineProperty(HTMLScriptElement.prototype, 'src', {
   ...src,
   set(this: HTMLScriptElement, value: string) {
     const code = SCRIPTS[/^\/next\/console\/([\w.]+)$/.exec(value)?.[1] ?? ''];
-    if (code === undefined) return src.set!.call(this, value);
-    this.text = code;
-    new MutationObserver((_, watch) => {
-      if (!this.isConnected) return;
-      watch.disconnect();
-      setTimeout(() => this.dispatchEvent(new Event('load')));
-    }).observe(document, { subtree: true, childList: true });
+    if (code !== undefined) return runIn(this, Promise.resolve(code));
+    if (/^\/(assets|next)\//.test(value)) return runIn(this, fromConsole(value));
+    return src.set!.call(this, value);
   },
 });
