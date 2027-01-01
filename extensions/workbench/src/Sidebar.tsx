@@ -22,7 +22,9 @@ export function Sidebar() {
   useEffect(() => setPicked(null), [change?.key, change?.pr]);
   const view: View = picked ?? (change ? 'review' : 'today');
   const path =
-    view === 'review' && change ? `/reviews/change?key=${encodeURIComponent(change.key)}&pr=${change.pr}` : '/today';
+    view === 'review' && change
+      ? `/reviews/change?key=${encodeURIComponent(change.key)}&pr=${encodeURIComponent(change.pr)}`
+      : '/today';
   return (
     <main className='super-page grid gap-3'>
       <header className='flex items-center gap-1'>
@@ -31,7 +33,7 @@ export function Sidebar() {
             Today
           </Tab>
           <Tab on={view === 'review'} onClick={() => setPicked('review')} title={change?.title}>
-            {change ? `Review #${change.pr}` : 'Review'}
+            {change ? `Review #${change.number}` : 'Review'}
           </Tab>
         </span>
         <span className='ml-auto flex items-center gap-1'>

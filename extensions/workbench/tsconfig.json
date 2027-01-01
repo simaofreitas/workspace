@@ -1,5 +1,5 @@
 {
-  // Type-checks against the product-pipeline checkout beside this repository, as the build does without PIPELINE.
+  // For editors, against the product-pipeline checkout beside this repository. `pnpm check` reads origin/main, as the build does.
   "compilerOptions": {
     "target": "es2022",
     "module": "esnext",
